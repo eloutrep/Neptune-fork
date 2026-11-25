@@ -108,7 +108,9 @@ $csv = Join-Path $out 'frametime.csv'
 if (Test-Path $csv) {
   $rows = Get-Content $csv | Where-Object { $_ -and -not $_.StartsWith('#') } | ConvertFrom-Csv
   $rows = @($rows | Where-Object { [double]::Parse($_.frames, $inv) -gt 0 })
-  # Estimated input-to-photon lower bound per interval: input age + present-to-display.
+  # est_latency_ms: input age + present-to-display, two means over different frames (not frame
+  # correlated); kept for older exes. With bef3684 or later, read input_to_display_ms and
+  # input_to_display_pipelined_ms instead.
   foreach ($row in $rows) {
     $a = 0.0; $d = 0.0
     $est = 'NaN'
@@ -136,9 +138,11 @@ if (Test-Path $csv) {
     foreach ($part in @(@('all rows', $rows), @('last half', $late))) {
       $r = $part[1]
       $frames = ($r | ForEach-Object { [double]::Parse($_.frames, $inv) } | Measure-Object -Sum).Sum
-      $dropped = ($r | ForEach-Object { [double]::Parse($_.dropped, $inv) } | Measure-Object -Sum).Sum
+      # The dump's dropped column is per frame (host.rs divides by the interval's frames):
+      # the interval's count is dropped * frames.
+      $dropped = ($r | ForEach-Object { [double]::Parse($_.dropped, $inv) * [double]::Parse($_.frames, $inv) } | Measure-Object -Sum).Sum
       $s.Add('')
-      $s.Add("== $($part[0]): $($r.Count) intervals, $frames frames, dropped draws $dropped")
+      $s.Add(("== {0}: {1} intervals, {2} frames, dropped draws {3:F0} ({4:F1}/frame)" -f $part[0], $r.Count, $frames, $dropped, ($dropped / [math]::Max(1, $frames))))
       foreach ($c in 'fps', 'ms_per_frame', 'frame_ms_max', 'cpu_prepare_ms', 'gpu_ms', 'gpu_pct', 'copies_ms',
         'textures_ms', 'copyback_ms', 'heap_ms', 'texture_refresh_ms', 'card_wait_ms', 'ram_mb', 'cpu_pct',
         'input_age_ms', 'input_age_ms_max', 'present_to_display_ms', 'queued_presents', 'est_latency_ms',
@@ -167,7 +171,7 @@ if (Test-Path $log) {
   $s.Add('')
   $s.Add('log markers:')
   foreach ($pat in 'console CPU instructions emulated', 'removed', 'mesh', 'upload heap', 'panic', 'presenting to a window',
-    'host pipeline library saved', 'dstorage: last') {
+    'host pipeline library saved', 'dstorage: last', 'shader writes looked for on the CPU', "host copies in the card's memory", 'no card copy for a title buffer') {
     $hit = Select-String -Path $log -SimpleMatch $pat | Select-Object -Last 1
     $count = @(Select-String -Path $log -SimpleMatch $pat).Count
     if ($hit) { $s.Add(("  [{0}] x{1}: {2}" -f $pat, $count, $hit.Line.Trim().Substring(0, [math]::Min(300, $hit.Line.Trim().Length)))) }
