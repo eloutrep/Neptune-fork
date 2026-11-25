@@ -8002,6 +8002,12 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// The swap chain's flags ([`swap_flags`]), for resizes.
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    /// Presents pass `DXGI_PRESENT_ALLOW_TEARING` ([`tearing`]).
+    tearing: bool,
+    /// The frame-latency waitable object ([`frame_latency`]).
+    waitable: Option<HANDLE>,
 }
 
 /// The process's CPU time in microseconds, kernel and user.
@@ -8547,7 +8553,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, p.flags)
             };
             match resized {
                 Ok(()) => {
@@ -8644,8 +8650,10 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let how = if p.tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+            let _ = p.swap_chain.Present(0, how);
             crate::frametime::presented(&p.swap_chain);
+            wait_for_room(p.waitable);
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -8769,14 +8777,29 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: swap_flags(&factory).0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            let waitable = frame_latency().and_then(|most| {
+                // SAFETY: the swap chain was made with the waitable flag.
+                let set = swap_chain.SetMaximumFrameLatency(most);
+                let handle = swap_chain.GetFrameLatencyWaitableObject();
+                (set.is_ok() && !handle.is_invalid()).then_some(handle)
+            });
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                tearing = tearing(&factory),
+                frame_latency = ?frame_latency(),
+                waitable = waitable.is_some(),
+                "presenting to a window"
+            );
             crate::overlay::start(hwnd, self.adapter.clone());
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
@@ -8788,7 +8811,89 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                flags: swap_flags(&factory),
+                tearing: tearing(&factory),
+                waitable,
             })
+        }
+    }
+}
+
+// ---- Presentation latency (NVIDIA target, works on any flip-model driver) ----
+//
+// `VICTORY_TEARING` (default on where the driver supports it): presents may
+// tear instead of waiting for the display's next refresh, in a window as
+// well (independent flip). A frame then reaches the screen up to one refresh
+// (16.7 ms at 60 Hz) earlier. `=0`: as before.
+//
+// `VICTORY_FRAME_LATENCY=1|2|3` (default 2): the swap chain is made
+// waitable and holds at most that many frames queued; the title's present
+// returns once the queue has room, so the next frame samples its input
+// later instead of rendering into a full queue. With two back buffers the
+// queue was already bounded by them, so 2 changes little on its own; 1
+// lowers latency further at a possible cost in frame rate (to be measured).
+// `=0`: not waitable, as before.
+
+/// Whether presents may tear (switch on and the driver supports it).
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_TEARING").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let Ok(f5) = factory.cast::<IDXGIFactory5>() else {
+            return false;
+        };
+        let mut allowed = windows::core::BOOL(0);
+        // SAFETY: a BOOL-sized out value for this feature.
+        let asked = unsafe {
+            f5.CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&raw mut allowed).cast(),
+                size_of_val(&allowed) as u32,
+            )
+        };
+        let on = asked.is_ok() && allowed.as_bool();
+        tracing::info!(on, "presents may tear (VICTORY_TEARING)");
+        on
+    })
+}
+
+/// The most frames the swap chain may queue; `None`: not waitable.
+fn frame_latency() -> Option<u32> {
+    static MOST: OnceLock<Option<u32>> = OnceLock::new();
+    *MOST.get_or_init(|| match std::env::var("VICTORY_FRAME_LATENCY").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n.min(3)),
+        None => Some(2),
+    })
+}
+
+/// The swap chain's flags: the same at creation and at every resize.
+fn swap_flags(factory: &IDXGIFactory2) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = 0;
+    if tearing(factory) {
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+    }
+    if frame_latency().is_some() {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(flags)
+}
+
+/// After a present: waits until the swap chain has room for the next frame
+/// (one wait per present, as the waitable object counts them), at most
+/// 100 ms so a lost frame cannot hang the title.
+fn wait_for_room(waitable: Option<HANDLE>) {
+    let Some(handle) = waitable else {
+        return;
+    };
+    // SAFETY: the swap chain's own waitable object, alive with it.
+    let waited = unsafe { WaitForSingleObject(handle, 100) };
+    if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(?waited, "the swap chain had no room after 100 ms");
         }
     }
 }
