@@ -306,7 +306,37 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
+    } else if p.left_out.is_none() && !p.shaders.is_empty() && eager_take() {
+        // (Builder) `VICTORY_EAGER_PIPELINES`: one no earlier run drew with, started at
+        // creation too (behind those listed: the early queue is first in, first out).
+        start(p, EARLY);
     }
+}
+
+/// (Builder) `VICTORY_EAGER_PIPELINES=<n>`: the first `n` title pipelines created that no
+/// earlier run drew with are made at creation as well, during loading, instead of at their
+/// first draw (where a pipeline still being made drops the draw: 678,666 dropped draws in
+/// the baseline, most "being made"). Off by default (0): every pipeline made holds driver
+/// memory, and the baseline machine ran within 0.25 GB of its commit limit. Made ones go
+/// into the library and, once drawn with, onto the early list, as any other.
+fn eager_take() -> bool {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    let most = *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_EAGER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if most > 0 {
+            tracing::info!(most, "title pipelines made at creation beyond the early list (VICTORY_EAGER_PIPELINES)");
+        }
+        most
+    });
+    if most == 0 {
+        return false;
+    }
+    let taken = TAKEN.fetch_add(1, Ordering::Relaxed);
+    if taken + 1 == most {
+        tracing::info!(most, "VICTORY_EAGER_PIPELINES: cap reached; later pipelines are made at first use");
+    }
+    taken < most
 }
 
 /// How the threads that wait in one frame share its budget
