@@ -138,6 +138,141 @@ static LOOPS_REPLACED: AtomicU64 = AtomicU64::new(0);
 /// of it is used, its size (0: not made yet; `usize::MAX`: it could not be made).
 static NEAR: std::sync::Mutex<(usize, usize, usize)> = std::sync::Mutex::new((0, 0, 0));
 
+/// Makes [`NEAR`] the first time: within reach of a 32-bit jump from the title's code at
+/// `rip`, tried every 16 MiB, below and above.
+fn make_near(near: &mut (usize, usize, usize), rip: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+    const SIZE: usize = 64 << 10;
+    if near.2 != 0 {
+        return;
+    }
+    let base = rip & !0xFFFF;
+    let mut made = 0usize;
+    'find: for step in 1..=100usize {
+        for at in [base.wrapping_sub(step << 24), base.wrapping_add(step << 24)] {
+            // SAFETY: a reservation of our own, where the address is free.
+            let p = unsafe { VirtualAlloc(at as *const _, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as usize;
+            if p != 0 {
+                made = p;
+                break 'find;
+            }
+        }
+    }
+    *near = if made == 0 { (0, 0, usize::MAX) } else { (made, 0, SIZE) };
+}
+
+/// Whether `rip` holds a jump into [`NEAR`]: an instruction another thread replaced
+/// between this thread's exception and its look at the bytes. Running it again runs the
+/// replacement.
+fn replaced_meanwhile(rip: usize) -> bool {
+    if !readable(rip, 5) {
+        return false;
+    }
+    // SAFETY: five readable bytes.
+    let b = unsafe { std::slice::from_raw_parts(rip as *const u8, 5) };
+    if b[0] != 0xE9 {
+        return false;
+    }
+    let to = (rip as i64 + 5 + i64::from(i32::from_le_bytes([b[1], b[2], b[3], b[4]]))) as usize;
+    let Ok(near) = NEAR.lock() else { return false };
+    near.2 != 0 && near.2 != usize::MAX && (near.0..near.0 + near.2).contains(&to)
+}
+
+/// (Builder) The trampoline for `insertq xmm(dst), xmm(src), len, idx` (immediate form):
+/// the field put with general registers, which are saved, as are the flags; the high
+/// quadword of `dst` is zeroed, as [`emulate`] does. Ends with `tail` (a `jmp back` or, in
+/// tests, a `ret`).
+fn insertq_code(dst: u8, src: u8, len: u8, idx: u8, tail: &[u8]) -> Vec<u8> {
+    let (dst, src, idx) = (dst & 15, src & 15, idx & 63);
+    // The mask decode::insertq uses: `len` ones (64 for 0) at `idx`, cut at bit 63.
+    let mask = decode::insertq(0, u64::MAX, len, idx);
+    let rex = |x: u8| 0x48 | ((x >> 3) << 2); // REX.W, and REX.R for xmm8-15
+    let mut c = vec![
+        0x9C, // pushfq
+        0x50, // push rax
+        0x51, // push rcx
+        0x52, // push rdx
+        0x66, rex(src), 0x0F, 0x7E, 0xC0 | (src & 7) << 3, // movq rax, xmm(src)
+    ];
+    if idx != 0 {
+        c.extend_from_slice(&[0x48, 0xC1, 0xE0, idx]); // shl rax, idx
+    }
+    c.extend_from_slice(&[0x48, 0xB9]); // mov rcx, mask
+    c.extend_from_slice(&mask.to_le_bytes());
+    c.extend_from_slice(&[
+        0x48, 0x21, 0xC8, // and rax, rcx
+        0x48, 0xF7, 0xD1, // not rcx
+        0x66, rex(dst), 0x0F, 0x7E, 0xC2 | (dst & 7) << 3, // movq rdx, xmm(dst)
+        0x48, 0x21, 0xCA, // and rdx, rcx
+        0x48, 0x09, 0xD0, // or rax, rdx
+        0x66, rex(dst), 0x0F, 0x6E, 0xC0 | (dst & 7) << 3, // movq xmm(dst), rax (high quadword zeroed)
+        0x5A, // pop rdx
+        0x59, // pop rcx
+        0x58, // pop rax
+        0x9D, // popfq
+    ]);
+    c.extend_from_slice(tail);
+    c
+}
+
+/// (Builder) The title has 19 `insertq` with immediates (SSE4a, which Intel CPUs lack), and
+/// every one run was an exception: a trip into Windows and back, thousands of cycles. The
+/// instruction (6 or 7 bytes) becomes a jump to [`insertq_code`] the first time it is met;
+/// the jump and the bytes after it up to eight go in with one store, so a thread arriving
+/// meanwhile runs the old instruction (and is emulated) or the jump. The rest of the
+/// instruction's bytes become `int3`, never reached: the instruction was only entered at its
+/// start. `VICTORY_PATCH_INSERTQ=0`: emulated every time, as before.
+fn patch_insertq(rip: usize, len: usize, dst: u8, src: u8, ilen: u8, idx: u8) {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_INSERTQ").is_none_or(|v| v != "0")) {
+        return;
+    }
+    // Room for the jump, and the eight bytes written in one cache line.
+    if !(5..=8).contains(&len) || rip % 64 > 56 || !readable(rip, 8) {
+        return;
+    }
+    let Ok(mut near) = NEAR.lock() else { return };
+    // SAFETY: eight readable bytes of code.
+    let now = unsafe { std::ptr::read_unaligned(rip as *const [u8; 8]) };
+    if now[0] == 0xE9 {
+        // Another thread replaced it already.
+        return;
+    }
+    make_near(&mut near, rip);
+    if near.2 == usize::MAX || near.1 + 80 > near.2 {
+        return;
+    }
+    let at = near.0 + near.1;
+    let mut code = insertq_code(dst, src, ilen, idx, &[0xE9]);
+    let from = at + code.len() + 4;
+    let Ok(rel_back) = i32::try_from((rip + len) as i64 - from as i64) else { return };
+    code.extend_from_slice(&rel_back.to_le_bytes());
+    let Ok(rel_there) = i32::try_from(at as i64 - (rip as i64 + 5)) else { return };
+    // SAFETY: memory of our own, with room (checked above); nothing runs it yet.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+    near.1 += code.len().next_multiple_of(16);
+    let mut word = now;
+    word[..5].copy_from_slice(&[0xE9, rel_there.to_le_bytes()[0], rel_there.to_le_bytes()[1], rel_there.to_le_bytes()[2], rel_there.to_le_bytes()[3]]);
+    word[5..len].fill(0xCC);
+    let mut old = 0u32;
+    // SAFETY: the instruction's bytes and those behind it up to eight, made writable for one
+    // store and restored; the bytes behind the instruction are written back as they were read.
+    unsafe {
+        if VirtualProtect(rip as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+            std::ptr::write_unaligned(rip as *mut u64, u64::from_le_bytes(word));
+            VirtualProtect(rip as *const _, 8, old, &mut old);
+            let n = INSERTQ_REPLACED.fetch_add(1, Relaxed) + 1;
+            if n <= 32 {
+                tracing::info!(at = format_args!("{rip:#x}"), dst, src, len = ilen, idx, n, "an insertq replaced where it stands");
+            }
+        }
+    }
+}
+
+/// `insertq` replaced where they stand ([`patch_insertq`]).
+static INSERTQ_REPLACED: AtomicU64 = AtomicU64::new(0);
+
 /// (Neptune) The title zeroes memory with `clzero; add rax, 40h; cmp rax, <reg>; jb` loops,
 /// and this CPU has no CLZERO: every run of such a loop was an exception, a trip into Windows
 /// and back and through every handler (8 million in five minutes, some 2,600 a frame, on the
@@ -146,7 +281,7 @@ static NEAR: std::sync::Mutex<(usize, usize, usize)> = std::sync::Mutex::new((0,
 /// above `rax`, leave `reg` in `rax`, with the flags of the loop's last compare. Other
 /// registers are as they were. `VICTORY_PATCH_CLZERO=0`: emulated every time, as before.
 fn patch_clzero_loop(rip: usize, end_reg: u8) {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").is_none_or(|v| v != "0")) {
         return;
@@ -165,24 +300,7 @@ fn patch_clzero_loop(rip: usize, end_reg: u8) {
         // Another thread replaced it already.
         return;
     }
-    const SIZE: usize = 64 << 10;
-    if near.2 == 0 {
-        // Within reach of a 32-bit jump from the title's code: tried every 16 MiB, below
-        // and above.
-        let base = rip & !0xFFFF;
-        let mut made = 0usize;
-        'find: for step in 1..=100usize {
-            for at in [base.wrapping_sub(step << 24), base.wrapping_add(step << 24)] {
-                // SAFETY: a reservation of our own, where the address is free.
-                let p = unsafe { VirtualAlloc(at as *const _, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as usize;
-                if p != 0 {
-                    made = p;
-                    break 'find;
-                }
-            }
-        }
-        *near = if made == 0 { (0, 0, usize::MAX) } else { (made, 0, SIZE) };
-    }
+    make_near(&mut near, rip);
     if near.2 == usize::MAX || near.1 + 48 > near.2 {
         return;
     }
@@ -257,7 +375,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // (Builder) Replaced by another thread after this one's exception: run it again.
+        return if replaced_meanwhile(rip) { CONTINUE_EXECUTION } else { 0 };
+    };
     // (Neptune) What kind, for the counts in the log, and so that the lock below is only
     // taken until each kind has been seen once (it was taken for every instruction, by
     // every thread).
@@ -380,14 +501,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             d.Low = decode::extrq(d.Low, len, idx);
             d.High = 0;
         }
-        ConsoleOnly::Insertq { dst, src, reg, len, idx } => {
+        ConsoleOnly::Insertq { dst, src, reg, len: field, idx } => {
             // SAFETY: as above.
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let s = x[src as usize & 15];
-            let (len, idx) = if reg { (s.High as u8, (s.High >> 8) as u8) } else { (len, idx) };
+            let (field, at) = if reg { (s.High as u8, (s.High >> 8) as u8) } else { (field, idx) };
             let d = &mut x[dst as usize & 15];
-            d.Low = decode::insertq(d.Low, s.Low, len, idx);
+            d.Low = decode::insertq(d.Low, s.Low, field, at);
             d.High = 0;
+            if !reg {
+                patch_insertq(rip, len, dst, src, field, at);
+            }
         }
     }
     ctx.Rip += len as u64;
@@ -406,8 +530,101 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             extrq = KINDS[5].load(Relaxed),
             insertq = KINDS[6].load(Relaxed),
             loops_replaced = LOOPS_REPLACED.load(Relaxed),
+            insertq_replaced = INSERTQ_REPLACED.load(Relaxed),
             "console CPU instructions emulated so far, the times Windows was asked about memory for them, and what clzero loops zeroed"
         );
     }
     CONTINUE_EXECUTION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::arch::x86_64::__m128i;
+
+    /// Runs an [`insertq_code`] trampoline (ending in `ret`) on real registers.
+    struct Exec(*mut u8);
+    impl Exec {
+        fn new(code: &[u8]) -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            // SAFETY: a fresh allocation of our own, filled before it runs.
+            unsafe {
+                let p = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as *mut u8;
+                assert!(!p.is_null());
+                std::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
+                Exec(p)
+            }
+        }
+    }
+    impl Drop for Exec {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: our own allocation, no longer run.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    fn xmm(low: u64, high: u64) -> __m128i {
+        // SAFETY: plain data of the same size.
+        unsafe { std::mem::transmute([low, high]) }
+    }
+    fn halves(v: __m128i) -> (u64, u64) {
+        // SAFETY: plain data of the same size.
+        let [l, h]: [u64; 2] = unsafe { std::mem::transmute(v) };
+        (l, h)
+    }
+
+    /// The trampoline for (dst, src) on `d` and `s`, through the registers it names; also
+    /// checks that rax, rcx, rdx, the flags and the source register are as they were.
+    fn run(dst: u8, src: u8, len: u8, idx: u8, d: u64, s: u64) -> (u64, u64) {
+        let exec = Exec::new(&insertq_code(dst, src, len, idx, &[0xC3]));
+        let f = exec.0;
+        let (mut a, mut b) = (xmm(d, 0x1111), xmm(s, 0x2222));
+        let (mut rax, mut rcx, mut rdx) = (0xA0A0u64, 0xC1C1u64, 0xD2D2u64);
+        let flags: u64;
+        macro_rules! call {
+            ($d:tt, $s:tt) => {
+                // SAFETY: the trampoline saves and restores what it uses but `dst`, and returns.
+                unsafe {
+                    std::arch::asm!(
+                        "stc", "call {f}", "pushfq", "pop {fl}",
+                        f = in(reg) f, fl = out(reg) flags,
+                        inout($d) a, inout($s) b,
+                        inout("rax") rax, inout("rcx") rcx, inout("rdx") rdx,
+                    )
+                }
+            };
+        }
+        match (dst, src) {
+            (0, 1) => call!("xmm0", "xmm1"),
+            (1, 0) => call!("xmm1", "xmm0"),
+            (9, 12) => call!("xmm9", "xmm12"),
+            (15, 3) => call!("xmm15", "xmm3"),
+            _ => unreachable!(),
+        }
+        assert_eq!((rax, rcx, rdx), (0xA0A0, 0xC1C1, 0xD2D2), "general registers kept");
+        assert_eq!(flags & 1, 1, "carry flag kept");
+        assert_eq!(halves(b), (s, 0x2222), "source kept");
+        halves(a)
+    }
+
+    #[test]
+    fn insertq_trampoline_matches_the_emulation() {
+        let values = [0u64, u64::MAX, 0x0123_4567_89AB_CDEF, 0xF0F0_0F0F_5555_AAAA];
+        let fields = [(0u8, 0u8), (8, 8), (16, 16), (1, 63), (4, 60), (12, 20), (63, 1), (32, 40), (7, 0), (64, 0)];
+        for (dst, src) in [(0u8, 1u8), (1, 0), (9, 12), (15, 3)] {
+            for &(len, idx) in &fields {
+                for &d in &values {
+                    for &s in &values {
+                        let want = decode::insertq(d, s, len, idx);
+                        assert_eq!(
+                            run(dst, src, len, idx, d, s),
+                            (want, 0),
+                            "insertq xmm{dst}, xmm{src}, {len}, {idx} on {d:#x}, {s:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
