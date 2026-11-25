@@ -1805,41 +1805,8 @@ impl HostHeap {
         tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
     }
 
-    /// (Neptune) Whether the pass over records copied in as bytes leaves title slot `index`
-    /// to its draws: a table's slot lately ([`HostHeap::tabled_lately`]), or a slot that was
-    /// a table's at some time in a block of [`TABLED_BLOCK`] slots where tables were made
-    /// lately.
-    ///
-    /// The second are the slots of tables the title writes for draws that are not drawn: the
-    /// ray-tracing structure builder's dispatches above all (some 2,000 a frame in the house,
-    /// dropped while the builder is off), whose tables lie in the same ring as every other
-    /// draw's. No draw made their tables, so their slots were "not a table's lately" and
-    /// 8,400 to 10,300 records a frame were mirrored, 8,400 to 8,900 of them in slots a table
-    /// had read at some time, all in slots 327,680 to 786,431 (run ve136); the buffer views
-    /// among them were then looked at by the pass over buffer views. A slot shaders pick by
-    /// index was never a table's, and is mirrored as before.
-    /// `VICTORY_HEAP_SYNC_BLOCKS=0`: only a table's slot lately is left, as before.
-    fn left_to_draws(&self, index: u32, frame: u64) -> bool {
-        if self.tabled_lately(index, frame) {
-            return true;
-        }
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !tabled_out()
-            || self.tabled_stamp(index) == 0
-            || !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_BLOCKS").is_none_or(|v| v != "0"))
-        {
-            return false;
-        }
-        let block = self
-            .tabled_blocks
-            .get((index / TABLED_BLOCK) as usize)
-            .map_or(0, |b| b.load(std::sync::atomic::Ordering::Relaxed));
-        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
-        block != 0 && u64::from(now.wrapping_sub(block)) <= TABLED_FRAMES
-    }
-
     /// (Neptune) Of title slots `slots`, those the pass over records copied in as bytes does
-    /// not leave to their draws ([`HostHeap::left_to_draws`], the same rule), into `out`;
+    /// not leave to their draws, into `out`;
     /// the others are counted ([`COPIED_TABLED`]). One pass over the stamps: asked slot by
     /// slot, with the frame and the switches looked up for each, the question alone was
     /// most of the 12 to 16 ms a frame the pass took over 310,000 to 365,000 slots (run
