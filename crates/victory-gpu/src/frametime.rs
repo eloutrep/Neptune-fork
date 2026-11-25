@@ -314,40 +314,32 @@ pub(crate) fn tick() {
         COUNT.fetch_add(1, Ordering::Relaxed);
     }
     *last = Some(now);
-    drop(last);
-    // The title's first input read since the previous present: how old it is now.
-    let read = INPUT_READ_US.swap(0, Ordering::Relaxed);
-    if read != 0 {
-        let age = clock_us().saturating_sub(read);
-        INPUT_AGE_SUM_US.fetch_add(age, Ordering::Relaxed);
-        INPUT_AGE_MAX_US.fetch_max(age, Ordering::Relaxed);
-        INPUT_AGE_N.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 // ---- Latency -------------------------------------------------------------
 //
 // Three figures per interval, all taken without waiting for the GPU:
 //
-// * `input_age_ms`: at a present, how long ago the title first read input
-//   (`IGameInput::GetCurrentReading`) since the previous present. A lower
-//   bound of input-to-present: an engine that simulates frame N+1 while
-//   frame N renders reads its input a frame earlier than this shows, and
-//   the host pad is polled every 8 ms on top (`gameinput.rs`, `POLL`).
-// * `present_to_display_ms`: from our `Present` call to the vblank DXGI
-//   reports the frame shown at (`GetFrameStatistics`, `SyncQPCTime`).
-// * `queued_presents`: presents sent and not yet shown, at each present.
+// * `input_age_ms`: right before a `Present` call, how long ago the title
+//   first read input (`IGameInput::GetCurrentReading`) since the previous
+//   present. A lower bound of input-to-present: an engine that simulates
+//   frame N+1 while frame N renders reads its input a frame earlier than
+//   this shows, and the host pad is polled every 8 ms on top
+//   (`gameinput.rs`, `POLL`).
+// * `present_to_display_ms`: from right before our `Present` call to the
+//   vblank DXGI reports the frame shown at (`GetFrameStatistics`,
+//   `SyncQPCTime`). A `Present` that blocks counts inside it.
+// * `queued_presents`: presents sent and not yet shown, after each present.
+//
+// One clock for all three: QPC, the clock `SyncQPCTime` is on. The instant
+// "before the present" is taken once ([`before_present`]), before the
+// `Present` call and before any wait that follows it, and used for both.
 //
 // Their sum, `input_age_ms + present_to_display_ms`, is an estimated
 // input-to-photon lower bound; the scan-out and the display add the rest.
 
-/// Microseconds on one monotonic clock since the first call.
-fn clock_us() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_micros() as u64
-}
-
-static INPUT_READ_US: AtomicU64 = AtomicU64::new(0);
+/// QPC when the title first read input since the previous present (0: none).
+static INPUT_READ_QPC: AtomicU64 = AtomicU64::new(0);
 static INPUT_AGE_SUM_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_AGE_MAX_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_AGE_N: AtomicU64 = AtomicU64::new(0);
@@ -362,18 +354,37 @@ pub fn input_read() {
     if !enabled() {
         return;
     }
-    let _ = INPUT_READ_US.compare_exchange(0, clock_us().max(1), Ordering::Relaxed, Ordering::Relaxed);
+    let now = qpc().0.max(1) as u64;
+    let _ = INPUT_READ_QPC.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
 }
 
-/// Recent presents: (present count, QPC at the `Present` call).
+/// Recent presents: (present count, QPC right before its `Present` call).
 struct Presents {
     ring: [(u32, i64); 16],
     next: usize,
     /// The last present count whose display time was taken.
     shown: u32,
+    /// The present count last noted in `ring`: a `Present` that failed does
+    /// not advance it, and is not noted twice.
+    noted: u32,
 }
 
-static PRESENTS: Mutex<Presents> = Mutex::new(Presents { ring: [(0, 0); 16], next: 0, shown: 0 });
+static PRESENTS: Mutex<Presents> = Mutex::new(Presents { ring: [(0, 0); 16], next: 0, shown: 0, noted: 0 });
+
+/// The instant right before a `Present` call ([`before_present`]), on QPC.
+#[derive(Clone, Copy)]
+pub(crate) struct BeforePresent(i64);
+
+/// Takes the instant right before a `Present` call; `None` while the dump is
+/// off. Call it before `Present` and before any wait around it.
+pub(crate) fn before_present() -> Option<BeforePresent> {
+    enabled().then(|| BeforePresent(qpc().0))
+}
+
+/// QPC ticks as microseconds.
+fn qpc_us(ticks: i64, freq: i64) -> u64 {
+    (i128::from(ticks.max(0)) * 1_000_000 / i128::from(freq.max(1))) as u64
+}
 
 fn qpc() -> (i64, i64) {
     use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -390,13 +401,23 @@ fn qpc() -> (i64, i64) {
     (now, freq)
 }
 
-/// Right after `Present` on `swap_chain`: notes the present and takes the
-/// display time of the newest frame DXGI reports shown. No GPU wait.
-pub(crate) fn presented(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) {
-    if !enabled() {
+/// Right after `Present` on `swap_chain` (and before any wait that follows
+/// it): notes the present at `before` ([`before_present`]), the input age at
+/// that instant, and the display time of the newest frame DXGI reports
+/// shown. No GPU wait.
+pub(crate) fn presented(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3, before: Option<BeforePresent>) {
+    let Some(BeforePresent(now)) = before else {
         return;
+    };
+    let freq = qpc().1;
+    // The title's first input read since the previous present: its age at the present.
+    let read = INPUT_READ_QPC.swap(0, Ordering::Relaxed) as i64;
+    if read != 0 {
+        let age = qpc_us(now - read, freq);
+        INPUT_AGE_SUM_US.fetch_add(age, Ordering::Relaxed);
+        INPUT_AGE_MAX_US.fetch_max(age, Ordering::Relaxed);
+        INPUT_AGE_N.fetch_add(1, Ordering::Relaxed);
     }
-    let (now, freq) = qpc();
     // SAFETY: plain queries on a live swap chain.
     let (id, stats) = unsafe {
         let id = swap_chain.GetLastPresentCount().unwrap_or(0);
@@ -407,9 +428,12 @@ pub(crate) fn presented(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapCh
         (id, ok.then_some(stats))
     };
     let mut p = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = p.next % p.ring.len();
-    p.ring[slot] = (id, now);
-    p.next = p.next.wrapping_add(1);
+    if id != 0 && id != p.noted {
+        let slot = p.next % p.ring.len();
+        p.ring[slot] = (id, now);
+        p.next = p.next.wrapping_add(1);
+        p.noted = id;
+    }
     let Some(stats) = stats else {
         return;
     };
@@ -422,7 +446,7 @@ pub(crate) fn presented(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapCh
     if let Some(&(_, at)) = p.ring.iter().find(|&&(n, at)| n == stats.PresentCount && at != 0)
         && stats.SyncQPCTime >= at
     {
-        let us = ((stats.SyncQPCTime - at) as i128 * 1_000_000 / i128::from(freq)) as u64;
+        let us = qpc_us(stats.SyncQPCTime - at, freq);
         DISPLAY_SUM_US.fetch_add(us, Ordering::Relaxed);
         DISPLAY_N.fetch_add(1, Ordering::Relaxed);
     }

@@ -8014,8 +8014,8 @@ struct Presenter {
     flags: DXGI_SWAP_CHAIN_FLAG,
     /// Presents pass `DXGI_PRESENT_ALLOW_TEARING` ([`tearing`]).
     tearing: bool,
-    /// The frame-latency waitable object ([`frame_latency`]).
-    waitable: Option<HANDLE>,
+    /// The frame-latency waitable object ([`frame_latency`]), closed on drop.
+    waitable: Option<Waitable>,
 }
 
 /// The process's CPU time in microseconds, kernel and user.
@@ -8658,10 +8658,10 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let how = if p.tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
-            let _ = p.swap_chain.Present(0, how);
-            crate::frametime::presented(&p.swap_chain);
-            wait_for_room(p.waitable);
+            let before = crate::frametime::before_present();
+            present(p);
+            crate::frametime::presented(&p.swap_chain, before);
+            wait_for_room(p.waitable.as_ref());
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -8792,11 +8792,31 @@ impl Host {
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
             let waitable = frame_latency().and_then(|most| {
-                // SAFETY: the swap chain was made with the waitable flag.
-                let set = swap_chain.SetMaximumFrameLatency(most);
-                let handle = swap_chain.GetFrameLatencyWaitableObject();
-                (set.is_ok() && !handle.is_invalid()).then_some(handle)
+                // SAFETY: the swap chain was made with the waitable flag; the
+                // handle is ours to close (`Waitable`'s drop), also when the
+                // latency cannot be set.
+                let handle = Waitable(swap_chain.GetFrameLatencyWaitableObject());
+                if handle.0.is_invalid() {
+                    tracing::warn!("no frame-latency waitable object: presents are not waited for");
+                    return None;
+                }
+                match swap_chain.SetMaximumFrameLatency(most) {
+                    Ok(()) => Some(handle),
+                    Err(e) => {
+                        tracing::warn!(error = %e, most, "frame latency not set: presents are not waited for");
+                        None
+                    }
+                }
             });
+            if tearing(&factory) {
+                // Tearing presents are refused in exclusive fullscreen
+                // (DXGI_ERROR_INVALID_CALL): DXGI's own Alt+Enter switch to it
+                // is turned off for this window, which stays a window
+                // (borderless or not) as the title made it.
+                if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
+                    tracing::warn!(error = %e, "DXGI's Alt+Enter not turned off");
+                }
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -8889,15 +8909,56 @@ fn swap_flags(factory: &IDXGIFactory2) -> DXGI_SWAP_CHAIN_FLAG {
     DXGI_SWAP_CHAIN_FLAG(flags)
 }
 
+/// The swap chain's frame-latency waitable object, closed with the presenter
+/// (`GetFrameLatencyWaitableObject` hands its caller a handle to close).
+struct Waitable(HANDLE);
+
+impl Drop for Waitable {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, closed once.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Presents `p`'s back buffer. With tearing: not while the swap chain is in
+/// exclusive fullscreen (which refuses it); and a present refused with
+/// DXGI_ERROR_INVALID_CALL is sent again without it, and tearing stops for
+/// this presenter. Other failures are logged (the first few).
+fn present(p: &mut Presenter) {
+    let fullscreen = || {
+        let mut on = windows::core::BOOL(0);
+        // SAFETY: a plain query of our swap chain; the output is not asked for.
+        unsafe { p.swap_chain.GetFullscreenState(Some(&mut on), None) }.is_ok() && on.as_bool()
+    };
+    let tear = p.tearing && !fullscreen();
+    let how = if tear { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+    // SAFETY: our swap chain; its back buffer was transitioned to PRESENT.
+    let mut sent = unsafe { p.swap_chain.Present(0, how) };
+    if tear && sent == DXGI_ERROR_INVALID_CALL {
+        tracing::warn!("a tearing present was refused: tearing stops for this swap chain");
+        p.tearing = false;
+        // SAFETY: as above.
+        sent = unsafe { p.swap_chain.Present(0, DXGI_PRESENT(0)) };
+    }
+    if sent.is_err() {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(error = %windows::core::Error::from(sent), tearing = tear, "present failed");
+        }
+    }
+}
+
 /// After a present: waits until the swap chain has room for the next frame
 /// (one wait per present, as the waitable object counts them), at most
 /// 100 ms so a lost frame cannot hang the title.
-fn wait_for_room(waitable: Option<HANDLE>) {
+fn wait_for_room(waitable: Option<&Waitable>) {
     let Some(handle) = waitable else {
         return;
     };
     // SAFETY: the swap chain's own waitable object, alive with it.
-    let waited = unsafe { WaitForSingleObject(handle, 100) };
+    let waited = unsafe { WaitForSingleObject(handle.0, 100) };
     if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
         static SAID: AtomicU32 = AtomicU32::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
