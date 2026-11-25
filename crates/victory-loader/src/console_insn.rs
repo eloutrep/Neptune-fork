@@ -252,6 +252,12 @@ fn patch_insertq(rip: usize, len: usize, dst: u8, src: u8, ilen: u8, idx: u8) {
     // SAFETY: memory of our own, with room (checked above); nothing runs it yet.
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
     near.1 += code.len().next_multiple_of(16);
+    // The trampoline is published (flushed) before anything jumps to it; if it cannot be,
+    // nothing jumps to it: the instruction stays emulated (its room in NEAR stays used).
+    if !flush_code(at, code.len()) {
+        tracing::warn!(at = format_args!("{rip:#x}"), "insertq not replaced: its trampoline could not be flushed");
+        return;
+    }
     let mut word = now;
     word[..5].copy_from_slice(&[0xE9, rel_there.to_le_bytes()[0], rel_there.to_le_bytes()[1], rel_there.to_le_bytes()[2], rel_there.to_le_bytes()[3]]);
     word[5..len].fill(0xCC);
@@ -262,6 +268,11 @@ fn patch_insertq(rip: usize, len: usize, dst: u8, src: u8, ilen: u8, idx: u8) {
         if VirtualProtect(rip as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
             std::ptr::write_unaligned(rip as *mut u64, u64::from_le_bytes(word));
             VirtualProtect(rip as *const _, 8, old, &mut old);
+            // The store is done either way (and x86 keeps instruction fetch coherent with
+            // it); a failed flush is logged, not undone.
+            if !flush_code(rip, 8) {
+                tracing::warn!(at = format_args!("{rip:#x}"), "a replaced insertq could not be flushed");
+            }
             let n = INSERTQ_REPLACED.fetch_add(1, Relaxed) + 1;
             if n <= 32 {
                 tracing::info!(at = format_args!("{rip:#x}"), dst, src, len = ilen, idx, n, "an insertq replaced where it stands");
@@ -272,6 +283,15 @@ fn patch_insertq(rip: usize, len: usize, dst: u8, src: u8, ilen: u8, idx: u8) {
 
 /// `insertq` replaced where they stand ([`patch_insertq`]).
 static INSERTQ_REPLACED: AtomicU64 = AtomicU64::new(0);
+
+/// `FlushInstructionCache` for `len` bytes of code at `at` in this process, as Windows asks
+/// after code is written or changed; whether it succeeded.
+fn flush_code(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a range of this process's own code; the call only flushes.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), at as *const _, len) != 0 }
+}
 
 /// (Neptune) The title zeroes memory with `clzero; add rax, 40h; cmp rax, <reg>; jb` loops,
 /// and this CPU has no CLZERO: every run of such a loop was an exception, a trip into Windows
@@ -625,6 +645,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The publication path as the handler takes it: a real `insertq xmm0, xmm1, 8, 16`
+    /// (then `ret`) in executable memory is replaced where it stands, the bytes behind it are
+    /// kept, a second replacement (another thread's) changes nothing, a thread that trapped
+    /// before the replacement is told to run the jump, and the replaced code computes what
+    /// the emulation does.
+    #[test]
+    fn insertq_is_replaced_where_it_stands_and_runs() {
+        const INSERTQ: [u8; 6] = [0xF2, 0x0F, 0x78, 0xC1, 0x08, 0x10];
+        let mut code = INSERTQ.to_vec();
+        code.push(0xC3); // ret
+        let exec = Exec::new(&code);
+        let rip = exec.0 as usize; // a fresh allocation: 64-byte aligned
+        assert_eq!(decode::decode(&code), Some((ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 8, idx: 16 }, 6)));
+        assert!(!replaced_meanwhile(rip), "not replaced yet");
+
+        patch_insertq(rip, 6, 0, 1, 8, 16);
+        // SAFETY: our own executable allocation.
+        let after = unsafe { std::ptr::read_unaligned(rip as *const [u8; 8]) };
+        assert_eq!(after[0], 0xE9, "a jump where the instruction began");
+        assert_eq!(after[5], 0xCC, "the instruction's other byte is int3");
+        assert_eq!(after[6], 0xC3, "the bytes behind the instruction are kept");
+        assert!(replaced_meanwhile(rip), "a thread that trapped on the old bytes runs the jump");
+
+        patch_insertq(rip, 6, 0, 1, 8, 16);
+        // SAFETY: as above.
+        let again = unsafe { std::ptr::read_unaligned(rip as *const [u8; 8]) };
+        assert_eq!(again, after, "a second replacement changes nothing");
+
+        for (d, s) in [(0u64, u64::MAX), (u64::MAX, 0xAB), (0x0123_4567_89AB_CDEF, 0xF0F0_0F0F_5555_AAAA)] {
+            let (mut a, b) = (xmm(d, 0x1111), xmm(s, 0x2222));
+            // SAFETY: the replaced code jumps to the trampoline, which keeps every register
+            // but xmm0 (whose high half it zeroes) and comes back to the `ret`.
+            unsafe { std::arch::asm!("call {f}", f = in(reg) rip, inout("xmm0") a, in("xmm1") b) };
+            assert_eq!(halves(a), (decode::insertq(d, s, 8, 16), 0), "insertq on {d:#x}, {s:#x}");
         }
     }
 }
