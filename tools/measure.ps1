@@ -9,7 +9,8 @@
 # writes summary.txt next to the raw files. Everything goes to <RunDir>\runs\<Tag>, outside the
 # repository (docs/asset-policy.md): the game's logs are derived data.
 #
-# Latency: the repository has no latency metric yet; summary.txt says so instead of guessing.
+# Latency: the dump's input_age_ms, present_to_display_ms and queued_presents
+# (crates/victory-gpu/src/frametime.rs); their sum is a lower bound of input-to-photon.
 #
 # Rules for comparable runs: same -Game, same console mode, same -Minutes, nothing else heavy
 # running (no cargo build by either agent), the game window left alone (auto-A taps through the
@@ -100,9 +101,22 @@ $csv = Join-Path $out 'frametime.csv'
 if (Test-Path $csv) {
   $rows = Get-Content $csv | Where-Object { $_ -and -not $_.StartsWith('#') } | ConvertFrom-Csv
   $rows = @($rows | Where-Object { [double]::Parse($_.frames, $inv) -gt 0 })
+  # Estimated input-to-photon lower bound per interval: input age + present-to-display.
+  foreach ($row in $rows) {
+    $a = 0.0; $d = 0.0
+    $est = 'NaN'
+    if ($null -ne $row.input_age_ms -and [double]::TryParse($row.input_age_ms, [Globalization.NumberStyles]::Float, $inv, [ref]$a) -and
+        [double]::TryParse($row.present_to_display_ms, [Globalization.NumberStyles]::Float, $inv, [ref]$d) -and
+        -not [double]::IsNaN($a) -and -not [double]::IsNaN($d)) { $est = ($a + $d).ToString($inv) }
+    $row | Add-Member -NotePropertyName est_latency_ms -NotePropertyValue $est
+  }
   if ($rows.Count -gt 0) {
     function Stat([object[]]$r, [string]$col) {
-      $v = @($r | ForEach-Object { [double]::Parse($_.$col, $inv) })
+      # Columns an older victory.exe does not write, and NaN (nothing measured), are skipped.
+      $v = @($r | ForEach-Object {
+          $x = 0.0
+          if ($null -ne $_.$col -and [double]::TryParse($_.$col, [Globalization.NumberStyles]::Float, $inv, [ref]$x) -and -not [double]::IsNaN($x)) { $x }
+        })
       if ($v.Count -eq 0) { return 'n/a' }
       $sorted = $v | Sort-Object
       $avg = ($v | Measure-Object -Average).Average
@@ -119,7 +133,8 @@ if (Test-Path $csv) {
       $s.Add('')
       $s.Add("== $($part[0]): $($r.Count) intervals, $frames frames, dropped draws $dropped")
       foreach ($c in 'fps', 'ms_per_frame', 'frame_ms_max', 'cpu_prepare_ms', 'gpu_ms', 'gpu_pct', 'copies_ms',
-        'textures_ms', 'copyback_ms', 'heap_ms', 'texture_refresh_ms', 'card_wait_ms', 'ram_mb', 'cpu_pct') {
+        'textures_ms', 'copyback_ms', 'heap_ms', 'texture_refresh_ms', 'card_wait_ms', 'ram_mb', 'cpu_pct',
+        'input_age_ms', 'input_age_ms_max', 'present_to_display_ms', 'queued_presents', 'est_latency_ms') {
         $s.Add(('{0,-20} {1}' -f $c, (Stat $r $c)))
       }
     }
@@ -149,6 +164,6 @@ if (Test-Path $log) {
   }
 }
 $s.Add('')
-$s.Add('latency: not measured (no latency metric in the repository yet)')
+$s.Add('latency: input_age_ms + present_to_display_ms = est_latency_ms, a lower bound of input-to-photon (n/a: this victory.exe has no latency columns)')
 $s | Set-Content (Join-Path $out 'summary.txt')
 $s

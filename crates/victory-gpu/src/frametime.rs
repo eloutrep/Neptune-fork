@@ -98,7 +98,8 @@ cpu_prepare_ms,gpu_ms,gpu_pct,copies_ms,copies_mb,textures_ms,textures_mb,\
 copyback_ms,copyback_mb,draws,dropped,making,indirect,heap_passes,heap_ms,\
 texture_refresh_ms,card_passes,card_compares,card_sent_mb,card_ranges,\
 card_pieces,card_fetched,card_fetched_mb,card_waits,card_wait_ms,\
-twins_into_depth,twins_into_colour,depth_planes,ram_mb,cpu_pct\n";
+twins_into_depth,twins_into_colour,depth_planes,ram_mb,cpu_pct,\
+input_age_ms,input_age_ms_max,present_to_display_ms,queued_presents\n";
 
 /// The `#` block a dump starts with: the machine and the switches, so a file
 /// from another PC can be compared and reproduced. `pandas.read_csv(...,
@@ -310,6 +311,134 @@ pub(crate) fn tick() {
         COUNT.fetch_add(1, Ordering::Relaxed);
     }
     *last = Some(now);
+    drop(last);
+    // The title's first input read since the previous present: how old it is now.
+    let read = INPUT_READ_US.swap(0, Ordering::Relaxed);
+    if read != 0 {
+        let age = clock_us().saturating_sub(read);
+        INPUT_AGE_SUM_US.fetch_add(age, Ordering::Relaxed);
+        INPUT_AGE_MAX_US.fetch_max(age, Ordering::Relaxed);
+        INPUT_AGE_N.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// ---- Latency -------------------------------------------------------------
+//
+// Three figures per interval, all taken without waiting for the GPU:
+//
+// * `input_age_ms`: at a present, how long ago the title first read input
+//   (`IGameInput::GetCurrentReading`) since the previous present. A lower
+//   bound of input-to-present: an engine that simulates frame N+1 while
+//   frame N renders reads its input a frame earlier than this shows, and
+//   the host pad is polled every 8 ms on top (`gameinput.rs`, `POLL`).
+// * `present_to_display_ms`: from our `Present` call to the vblank DXGI
+//   reports the frame shown at (`GetFrameStatistics`, `SyncQPCTime`).
+// * `queued_presents`: presents sent and not yet shown, at each present.
+//
+// Their sum, `input_age_ms + present_to_display_ms`, is an estimated
+// input-to-photon lower bound; the scan-out and the display add the rest.
+
+/// Microseconds on one monotonic clock since the first call.
+fn clock_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+static INPUT_READ_US: AtomicU64 = AtomicU64::new(0);
+static INPUT_AGE_SUM_US: AtomicU64 = AtomicU64::new(0);
+static INPUT_AGE_MAX_US: AtomicU64 = AtomicU64::new(0);
+static INPUT_AGE_N: AtomicU64 = AtomicU64::new(0);
+static DISPLAY_SUM_US: AtomicU64 = AtomicU64::new(0);
+static DISPLAY_N: AtomicU64 = AtomicU64::new(0);
+static QUEUED_SUM: AtomicU64 = AtomicU64::new(0);
+static QUEUED_N: AtomicU64 = AtomicU64::new(0);
+
+/// The title read input (called from the HLE's `GetCurrentReading`). Keeps
+/// the first read since the previous present; one atomic when the dump is on.
+pub fn input_read() {
+    if !enabled() {
+        return;
+    }
+    let _ = INPUT_READ_US.compare_exchange(0, clock_us().max(1), Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// Recent presents: (present count, QPC at the `Present` call).
+struct Presents {
+    ring: [(u32, i64); 16],
+    next: usize,
+    /// The last present count whose display time was taken.
+    shown: u32,
+}
+
+static PRESENTS: Mutex<Presents> = Mutex::new(Presents { ring: [(0, 0); 16], next: 0, shown: 0 });
+
+fn qpc() -> (i64, i64) {
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    let freq = *FREQ.get_or_init(|| {
+        let mut f = 0;
+        // SAFETY: a valid out pointer.
+        unsafe { QueryPerformanceFrequency(&mut f) };
+        f.max(1)
+    });
+    let mut now = 0;
+    // SAFETY: a valid out pointer.
+    unsafe { QueryPerformanceCounter(&mut now) };
+    (now, freq)
+}
+
+/// Right after `Present` on `swap_chain`: notes the present and takes the
+/// display time of the newest frame DXGI reports shown. No GPU wait.
+pub(crate) fn presented(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) {
+    if !enabled() {
+        return;
+    }
+    let (now, freq) = qpc();
+    // SAFETY: plain queries on a live swap chain.
+    let (id, stats) = unsafe {
+        let id = swap_chain.GetLastPresentCount().unwrap_or(0);
+        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+        // Fails until a frame has been shown, and when the statistics are
+        // disjoint (a mode change); then only the present is noted.
+        let ok = swap_chain.GetFrameStatistics(&mut stats).is_ok();
+        (id, ok.then_some(stats))
+    };
+    let mut p = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = p.next % p.ring.len();
+    p.ring[slot] = (id, now);
+    p.next = p.next.wrapping_add(1);
+    let Some(stats) = stats else {
+        return;
+    };
+    QUEUED_SUM.fetch_add(u64::from(id.saturating_sub(stats.PresentCount)), Ordering::Relaxed);
+    QUEUED_N.fetch_add(1, Ordering::Relaxed);
+    if stats.PresentCount == 0 || stats.PresentCount == p.shown {
+        return;
+    }
+    p.shown = stats.PresentCount;
+    if let Some(&(_, at)) = p.ring.iter().find(|&&(n, at)| n == stats.PresentCount && at != 0)
+        && stats.SyncQPCTime >= at
+    {
+        let us = ((stats.SyncQPCTime - at) as i128 * 1_000_000 / i128::from(freq)) as u64;
+        DISPLAY_SUM_US.fetch_add(us, Ordering::Relaxed);
+        DISPLAY_N.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// (input_age_ms avg, input_age_ms max, present_to_display_ms avg,
+/// queued_presents avg) over the interval; resets them. NaN where nothing
+/// was measured, so an empty interval is not read as zero latency.
+fn take_latency() -> (f64, f64, f64, f64) {
+    let avg = |sum: &AtomicU64, n: &AtomicU64, scale: f64| {
+        let (s, n) = (sum.swap(0, Ordering::Relaxed), n.swap(0, Ordering::Relaxed));
+        if n == 0 { f64::NAN } else { s as f64 / n as f64 / scale }
+    };
+    let input_n = INPUT_AGE_N.load(Ordering::Relaxed);
+    let input_max = INPUT_AGE_MAX_US.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+    let input = avg(&INPUT_AGE_SUM_US, &INPUT_AGE_N, 1000.0);
+    let display = avg(&DISPLAY_SUM_US, &DISPLAY_N, 1000.0);
+    let queued = avg(&QUEUED_SUM, &QUEUED_N, 1.0);
+    (input, if input_n == 0 { f64::NAN } else { input_max }, display, queued)
 }
 
 /// The worst and average frame in the interval, in milliseconds, and how
@@ -376,8 +505,9 @@ pub(crate) fn record(r: &Row) {
     let t_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
+    let (input_age_ms, input_age_ms_max, present_to_display_ms, queued_presents) = take_latency();
     let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = writeln!(
+    let _ = write!(
         file,
         "{t_ms},{frame},{frames:.3},{fps:.3},{ms:.3},{max:.3},{avg:.3},\
          {cpu:.3},{gpu:.3},{gpu_pct:.3},{copies_ms:.3},{copies_mb:.3},\
@@ -423,6 +553,10 @@ pub(crate) fn record(r: &Row) {
         depth_planes = r.depth_planes,
         ram_mb = r.ram_mb,
         cpu_pct = r.cpu_pct,
+    );
+    let _ = writeln!(
+        file,
+        ",{input_age_ms:.3},{input_age_ms_max:.3},{present_to_display_ms:.3},{queued_presents:.3}"
     );
     let _ = file.flush();
 }
