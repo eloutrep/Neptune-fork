@@ -100,6 +100,24 @@ Branches on the shared remote:
 
   Do not push red.
 
+  **Upstream is red at `baseline-7af0fa5` (found 2026-11-25).** Until the
+  reviewer has fixed that, the gate is "nothing new" instead:
+  * `cargo build --release -p victory` and `cargo xtask policy` pass;
+  * `cargo clippy -p <crate> --no-deps` reports nothing in the lines the
+    commit touched;
+  * the commit does not reformat code it did not change.
+
+  What is red upstream:
+  * The `victory-gpu` test target does not compile: E0061 at
+    `descriptor/host.rs:3662-3666`, and E0308/E0063 at `shadow.rs:4661`.
+  * Clippy reports errors in `victory-formats` (`texture.rs:1050`) and about
+    ten in `victory-gpu`.
+  * `cargo fmt --check` fails on existing files.
+
+  **The reviewer's first improvement:** make `cargo test --workspace`
+  compile and pass, then clippy, then fmt, each as its own commit on
+  `review/improvements`. After that, the full gate applies again.
+
 ## Reviewer setup (once)
 
 ```powershell
