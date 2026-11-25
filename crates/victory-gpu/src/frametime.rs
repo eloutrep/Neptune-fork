@@ -102,7 +102,8 @@ card_pieces,card_fetched,card_fetched_mb,card_waits,card_wait_ms,\
 twins_into_depth,twins_into_colour,depth_planes,ram_mb,cpu_pct,\
 input_age_ms,input_age_ms_max,present_to_display_ms,queued_presents,\
 title_write_ms,title_write_calls,title_write_mb,title_read_ms,title_read_calls,title_read_mb,\
-guards_ms,guards_calls\n";
+guards_ms,guards_calls,\
+input_to_display_ms,input_to_display_pipelined_ms,refresh_ms\n";
 
 /// The `#` block a dump starts with: the machine and the switches, so a file
 /// from another PC can be compared and reproduced. `pandas.read_csv(...,
@@ -358,18 +359,75 @@ pub fn input_read() {
     let _ = INPUT_READ_QPC.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
 }
 
-/// Recent presents: (present count, QPC right before its `Present` call).
+/// One present noted in [`Presents`]: QPC right before its `Present` call,
+/// the first input read since the previous present (0: none), and the one
+/// before that (the previous present's), all on QPC.
+#[derive(Clone, Copy)]
+struct Noted {
+    id: u32,
+    at: i64,
+    read: i64,
+    read_before: i64,
+}
+
+/// Recent presents, and what DXGI's statistics said last.
 struct Presents {
-    ring: [(u32, i64); 16],
+    ring: [Noted; 16],
     next: usize,
     /// The last present count whose display time was taken.
     shown: u32,
     /// The present count last noted in `ring`: a `Present` that failed does
     /// not advance it, and is not noted twice.
     noted: u32,
+    /// The input read noted with the previous present (for `read_before`).
+    last_read: i64,
+    /// The last statistics' vblank: (`SyncRefreshCount`, `SyncQPCTime`).
+    last_sync: (u32, i64),
+    /// The display's refresh period in QPC ticks, from successive
+    /// statistics (0: not known yet).
+    period: i64,
 }
 
-static PRESENTS: Mutex<Presents> = Mutex::new(Presents { ring: [(0, 0); 16], next: 0, shown: 0, noted: 0 });
+static PRESENTS: Mutex<Presents> = Mutex::new(Presents {
+    ring: [Noted { id: 0, at: 0, read: 0, read_before: 0 }; 16],
+    next: 0,
+    shown: 0,
+    noted: 0,
+    last_read: 0,
+    last_sync: (0, 0),
+    period: 0,
+});
+
+/// When the frame of `stats.PresentCount` reached the screen, on QPC.
+/// `SyncQPCTime` is the time of vblank `SyncRefreshCount`, the latest one;
+/// the frame was shown at vblank `PresentRefreshCount`, which may be earlier,
+/// so the refresh periods between them are taken off. `None` while the
+/// period is not known and they differ.
+fn shown_at(stats: &windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS, period: i64) -> Option<i64> {
+    let behind = i64::from(stats.SyncRefreshCount.wrapping_sub(stats.PresentRefreshCount) as i32);
+    match behind {
+        0 => Some(stats.SyncQPCTime),
+        b if b > 0 && period > 0 => Some(stats.SyncQPCTime - b * period),
+        _ => None,
+    }
+}
+
+/// The refresh period from two statistics' vblanks (QPC ticks), folded into
+/// `period` (a slow average, so one late report does not move it far).
+fn fold_period(period: i64, last: (u32, i64), now: (u32, i64)) -> i64 {
+    let refreshes = i64::from(now.0.wrapping_sub(last.0) as i32);
+    if last.1 == 0 || refreshes <= 0 || now.1 <= last.1 {
+        return period;
+    }
+    let one = (now.1 - last.1) / refreshes;
+    if one <= 0 {
+        period
+    } else if period == 0 {
+        one
+    } else {
+        (period * 7 + one) / 8
+    }
+}
 
 /// The instant right before a `Present` call ([`before_present`]), on QPC.
 #[derive(Clone, Copy)]
@@ -430,26 +488,67 @@ pub(crate) fn presented(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapCh
     let mut p = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
     if id != 0 && id != p.noted {
         let slot = p.next % p.ring.len();
-        p.ring[slot] = (id, now);
+        p.ring[slot] = Noted { id, at: now, read, read_before: p.last_read };
         p.next = p.next.wrapping_add(1);
         p.noted = id;
+        p.last_read = read;
     }
     let Some(stats) = stats else {
         return;
     };
     QUEUED_SUM.fetch_add(u64::from(id.saturating_sub(stats.PresentCount)), Ordering::Relaxed);
     QUEUED_N.fetch_add(1, Ordering::Relaxed);
+    let sync = (stats.SyncRefreshCount, stats.SyncQPCTime);
+    if sync != p.last_sync {
+        p.period = fold_period(p.period, p.last_sync, sync);
+        p.last_sync = sync;
+    }
+    if p.period > 0 {
+        REFRESH_SUM_US.fetch_add(qpc_us(p.period, freq), Ordering::Relaxed);
+        REFRESH_N.fetch_add(1, Ordering::Relaxed);
+    }
     if stats.PresentCount == 0 || stats.PresentCount == p.shown {
         return;
     }
     p.shown = stats.PresentCount;
-    if let Some(&(_, at)) = p.ring.iter().find(|&&(n, at)| n == stats.PresentCount && at != 0)
-        && stats.SyncQPCTime >= at
-    {
-        let us = qpc_us(stats.SyncQPCTime - at, freq);
-        DISPLAY_SUM_US.fetch_add(us, Ordering::Relaxed);
-        DISPLAY_N.fetch_add(1, Ordering::Relaxed);
+    let Some(shown) = shown_at(&stats, p.period) else {
+        return;
+    };
+    let Some(&frame) = p.ring.iter().find(|f| f.id == stats.PresentCount && f.at != 0) else {
+        return;
+    };
+    if shown < frame.at {
+        return;
     }
+    DISPLAY_SUM_US.fetch_add(qpc_us(shown - frame.at, freq), Ordering::Relaxed);
+    DISPLAY_N.fetch_add(1, Ordering::Relaxed);
+    // Input to the screen, two bounds (which read fed which frame is the
+    // title's own business): the read since the previous present (no
+    // pipelining between the title's simulation and its rendering), and the
+    // read one present earlier (one frame of it, as engines commonly have).
+    for (read, sum, n) in [(frame.read, &PHOTON_SUM_US, &PHOTON_N), (frame.read_before, &PHOTON_NEXT_SUM_US, &PHOTON_NEXT_N)] {
+        if read != 0 && shown >= read {
+            sum.fetch_add(qpc_us(shown - read, freq), Ordering::Relaxed);
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+static PHOTON_SUM_US: AtomicU64 = AtomicU64::new(0);
+static PHOTON_N: AtomicU64 = AtomicU64::new(0);
+static PHOTON_NEXT_SUM_US: AtomicU64 = AtomicU64::new(0);
+static PHOTON_NEXT_N: AtomicU64 = AtomicU64::new(0);
+static REFRESH_SUM_US: AtomicU64 = AtomicU64::new(0);
+static REFRESH_N: AtomicU64 = AtomicU64::new(0);
+
+/// (input_to_display_ms, input_to_display_pipelined_ms, refresh_ms) over the
+/// interval, averages; resets them. NaN where nothing was measured.
+fn take_photon() -> (f64, f64, f64) {
+    let avg = |sum: &AtomicU64, n: &AtomicU64| {
+        let (s, n) = (sum.swap(0, Ordering::Relaxed), n.swap(0, Ordering::Relaxed));
+        if n == 0 { f64::NAN } else { s as f64 / n as f64 / 1000.0 }
+    };
+    (avg(&PHOTON_SUM_US, &PHOTON_N), avg(&PHOTON_NEXT_SUM_US, &PHOTON_NEXT_N), avg(&REFRESH_SUM_US, &REFRESH_N))
 }
 
 /// (input_age_ms avg, input_age_ms max, present_to_display_ms avg,
@@ -632,11 +731,57 @@ pub(crate) fn record(r: &Row) {
         cpu_pct = r.cpu_pct,
     );
     let [w, rd, g] = take_parts(r.frames);
+    let (photon, photon_pipelined, refresh_ms) = take_photon();
     let _ = writeln!(
         file,
         ",{input_age_ms:.3},{input_age_ms_max:.3},{present_to_display_ms:.3},{queued_presents:.3},\
-         {:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+         {:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},\
+         {photon:.3},{photon_pipelined:.3},{refresh_ms:.3}",
         w.0, w.1, w.2, rd.0, rd.1, rd.2, g.0, g.1
     );
     let _ = file.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS;
+
+    fn stats(present_refresh: u32, sync_refresh: u32, sync_qpc: i64) -> DXGI_FRAME_STATISTICS {
+        DXGI_FRAME_STATISTICS {
+            PresentCount: 7,
+            PresentRefreshCount: present_refresh,
+            SyncRefreshCount: sync_refresh,
+            SyncQPCTime: sync_qpc,
+            SyncGPUTime: 0,
+        }
+    }
+
+    /// The frame was shown at `PresentRefreshCount`, not at the latest vblank
+    /// the statistics report: the refreshes between are taken off.
+    #[test]
+    fn shown_at_takes_off_the_refreshes_after_the_frame() {
+        // Shown at the vblank reported: that vblank's time.
+        assert_eq!(shown_at(&stats(100, 100, 5_000_000), 0), Some(5_000_000));
+        // Shown 3 refreshes before the vblank reported, period 166,667 ticks (60 Hz at 10 MHz).
+        assert_eq!(shown_at(&stats(97, 100, 5_000_000), 166_667), Some(5_000_000 - 3 * 166_667));
+        // Period not known yet and the counts differ: no answer rather than a wrong one.
+        assert_eq!(shown_at(&stats(97, 100, 5_000_000), 0), None);
+        // Counts that wrap around u32.
+        assert_eq!(shown_at(&stats(u32::MAX, 1, 1_000_000), 100), Some(1_000_000 - 2 * 100));
+        // A present refresh count ahead of the sync one is inconsistent: no answer.
+        assert_eq!(shown_at(&stats(101, 100, 5_000_000), 100), None);
+    }
+
+    #[test]
+    fn the_refresh_period_comes_from_successive_vblanks() {
+        // First pair: the period is the step.
+        assert_eq!(fold_period(0, (100, 1_000_000), (103, 1_500_000)), 166_666);
+        // No previous vblank, no step forward, or time going back: unchanged.
+        assert_eq!(fold_period(0, (0, 0), (103, 1_500_000)), 0);
+        assert_eq!(fold_period(166_666, (103, 1_500_000), (103, 1_500_000)), 166_666);
+        assert_eq!(fold_period(166_666, (103, 1_500_000), (104, 1_400_000)), 166_666);
+        // Later steps move it slowly (an eighth of the difference).
+        assert_eq!(fold_period(160_000, (100, 0x10), (101, 0x10 + 168_000)), 161_000);
+    }
 }

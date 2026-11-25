@@ -9,8 +9,8 @@
 # writes summary.txt next to the raw files. Everything goes to <RunDir>\runs\<Tag>, outside the
 # repository (docs/asset-policy.md): the game's logs are derived data.
 #
-# Latency: the dump's input_age_ms, present_to_display_ms and queued_presents
-# (crates/victory-gpu/src/frametime.rs); their sum is a lower bound of input-to-photon.
+# Latency: input_to_display_ms (input read since the previous present to the vblank the frame was shown at) and
+# input_to_display_pipelined_ms (the read one present earlier) bound input-to-photon; see frametime.rs.
 #
 # Cache: the pipeline library and early list (%LOCALAPPDATA%\victory\cache\pipelines) change
 # every run (each run saves what it compiled and drew with), so the first run after a warm or
@@ -142,7 +142,8 @@ if (Test-Path $csv) {
       foreach ($c in 'fps', 'ms_per_frame', 'frame_ms_max', 'cpu_prepare_ms', 'gpu_ms', 'gpu_pct', 'copies_ms',
         'textures_ms', 'copyback_ms', 'heap_ms', 'texture_refresh_ms', 'card_wait_ms', 'ram_mb', 'cpu_pct',
         'input_age_ms', 'input_age_ms_max', 'present_to_display_ms', 'queued_presents', 'est_latency_ms',
-        'title_write_ms', 'title_write_calls', 'title_write_mb', 'title_read_ms', 'title_read_calls', 'title_read_mb', 'guards_ms', 'guards_calls') {
+        'title_write_ms', 'title_write_calls', 'title_write_mb', 'title_read_ms', 'title_read_calls', 'title_read_mb', 'guards_ms', 'guards_calls',
+        'input_to_display_ms', 'input_to_display_pipelined_ms', 'refresh_ms') {
         $s.Add(('{0,-20} {1}' -f $c, (Stat $r $c)))
       }
     }
@@ -180,6 +181,6 @@ if (Test-Path $log) {
   }
 }
 $s.Add('')
-$s.Add('latency: input_age_ms + present_to_display_ms = est_latency_ms, a lower bound of input-to-photon (n/a: this victory.exe has no latency columns)')
+$s.Add('latency: input_to_display_ms (no title pipelining) .. input_to_display_pipelined_ms (one frame of it) bound input-to-photon; scan-out and the panel add the rest. n/a: this victory.exe has no such columns')
 $s | Set-Content (Join-Path $out 'summary.txt')
 $s
