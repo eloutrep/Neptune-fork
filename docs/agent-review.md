@@ -1,119 +1,182 @@
-# Agent review protocol
+# Agent co-work protocol
 
-Two agents work on this fork:
+Two agents work on this fork at the same time:
 
-* **Builder** — makes changes on branch `perf/full-parity`, one task per
-  commit, following `VIctory-full-parity.md` (the full-parity plan) adapted to
-  this fork. Goal: higher frame rate, lower latency, no regressions.
-* **Reviewer** — reviews every commit the builder pushes **before** anything is
-  tested on the game or merged.
+* **Builder** — makes the concrete frame-rate and latency improvements on
+  branch `perf/full-parity`, one change per commit, following the full-parity
+  plan adapted to this fork.
+* **Reviewer** — continuously reviews every builder commit, and also improves
+  the existing code, on its own branch `review/improvements`.
 
-No change is run against the game, and no next task is started, until the
-reviewer has written a verdict for it.
+Once there are concrete, reviewed gains, the work becomes a public fork of
+Neptune VI. Until then everything stays in the local review remote.
 
-## Repositories
+## Target
+
+* **NVIDIA only.** AMD is out of scope: no AMD-specific paths, no AMD testing,
+  no work to keep AMD-only behaviour alive. Generic D3D12 code that already
+  works on AMD may stay, but it is never a reason to hold back an NVIDIA path.
+* **Machine:** NVIDIA GeForce RTX 3060 12 GB (Ampere), driver 610.88,
+  Windows 11. Installed RAM and the ReBAR state are recorded in
+  `docs/fork-profile.md`.
+* **Goals:** higher and steadier frame rate, lower input-to-photon latency,
+  no new dropped draws, no device removals, no visual regressions.
+
+### Map the title's D3D12X calls to NVIDIA's own paths
+
+The game is written against D3D12X, the Xbox flavour of D3D12. For each
+D3D12X call or console feature the translator emulates, pick the fastest
+native path that this RTX 3060 and driver actually support:
+
+1. **Standard D3D12 features the driver exposes.** Check them at runtime, and
+   check each one before using it: enhanced barriers, GPU upload heaps
+   (ReBAR), mesh shaders, DXR 1.1 / inline `RayQuery`, sampler feedback,
+   `ExecuteIndirect` with the right command signatures, and shader model 6.6+
+   features.
+2. **NVIDIA extensions through NVAPI.** Use them where D3D12 has no
+   equivalent. NVAPI is loaded at run time from the driver's `nvapi64.dll`,
+   and no NVIDIA binary is ever committed. Candidates, in priority order:
+   * **Reflex low-latency mode.** Use `NvAPI_D3D_SetSleepMode`,
+     `NvAPI_D3D_Sleep` and `NvAPI_D3D_SetLatencyMarker`. This is the main
+     latency lever.
+   * **NVAPI D3D12 pipeline and shader extensions.** Use them where they
+     replace an emulated console behaviour.
+   * **Ada-only features (Shader Execution Reordering, opacity
+     micromaps).** These are no-ops on Ampere, so do not build on them for
+     this machine.
+3. Every NVIDIA-specific path:
+   * has a `VICTORY_*` switch;
+   * logs when it is active and when it falls back;
+   * falls back cleanly when NVAPI or a feature is missing;
+   * keeps the invariant that a GPU address is a CPU address.
+
+Any bindings we write ourselves must stay license-compatible with GPL-3.0. The
+NVAPI SDK headers are MIT.
+
+## Repositories and files
 
 | What | Where |
 |---|---|
 | Builder's working copy | `C:\Users\eloit\Documents\GitRepository\NeptuneFork` |
-| Local review remote (bare) | `C:\Users\eloit\Documents\GitRepository\NeptuneFork-review.git` |
+| Reviewer's working copy | `C:\Users\eloit\Documents\GitRepository\NeptuneFork-reviewer` |
+| Shared local remote (bare) | `C:\Users\eloit\Documents\GitRepository\NeptuneFork-review.git` |
 | Upstream (read-only, never pushed to) | `https://github.com/zm0kiemedia/Neptune_VI` |
-| Review log (outside the repo) | `C:\Users\eloit\Documents\GitRepository\NeptuneFork-review-log.md` |
+| Review log | `C:\Users\eloit\Documents\GitRepository\NeptuneFork-review-log.md` |
+| File claims | `C:\Users\eloit\Documents\GitRepository\NeptuneFork-claims.md` |
 | Plan | `C:\Users\eloit\Downloads\VIctory-full-parity.md` |
-| Game dump (never copied into the repo) | `C:\Users\eloit\Downloads\mondump` (full dump), `C:\Users\eloit\Downloads\allo\game_scarlett_master.exe` |
+| Game dump | `C:\Users\eloit\Downloads\mondump`, `C:\Users\eloit\Downloads\allo\game_scarlett_master.exe` |
 
-Branches and tags on the review remote:
+The plan's Fork Profile (Rule 2) goes in `docs/fork-profile.md`. The game dump
+is read at run time only and is never copied into either repository.
 
-* `main` — untouched upstream at `7af0fa5`; tag `baseline-7af0fa5` marks it.
-* `perf/full-parity` — the builder's work. Every commit is one reviewable step.
+The log, the claims file and the game dump are all outside the repository.
+
+Branches on the shared remote:
+
+* `main` is untouched upstream. The tag `baseline-7af0fa5` marks it.
+* `perf/full-parity` is the builder's branch. Only the builder pushes here.
+* `review/improvements` is the reviewer's branch. Only the reviewer pushes
+  here. It holds fixes to builder commits and improvements to existing code.
+
+## Avoiding collisions
+
+* **Claim files before editing them.** Before editing, each agent adds a line
+  to `NeptuneFork-claims.md`:
+  `builder|reviewer — <files or module> — <task> — <date time>`.
+  It removes the line after pushing. Neither agent edits a file the other has
+  claimed. If you need a file the other agent holds, write a note in the claims
+  file and work on something else.
+* **Merge, don't rewrite history.** Never force-push or rebase a shared
+  branch. Each agent merges the other's branch:
+  * The builder runs `git merge review/improvements` at the start of every
+    task.
+  * The reviewer runs `git merge perf/full-parity` before starting a new
+    improvement.
+* **Every pushed commit must pass the gate.** That means:
+  * `cargo xtask policy`, `cargo fmt --check` and clippy (`-D warnings`)
+    pass;
+  * `cargo test --workspace` passes;
+  * `cargo build --release -p victory` succeeds.
+
+  Do not push red.
 
 ## Reviewer setup (once)
 
 ```powershell
-git clone C:\Users\eloit\Documents\GitRepository\NeptuneFork-review.git C:\Users\eloit\Documents\GitRepository\NeptuneFork-reviewer
-cd C:\Users\eloit\Documents\GitRepository\NeptuneFork-reviewer
-git config core.hooksPath .githooks
+git clone -b review/improvements C:\Users\eloit\Documents\GitRepository\NeptuneFork-review.git C:\Users\eloit\Documents\GitRepository\NeptuneFork-reviewer
 ```
 
-Use your own clone; do not edit the builder's working copy.
+```powershell
+cd C:\Users\eloit\Documents\GitRepository\NeptuneFork-reviewer; git config core.hooksPath .githooks
+```
 
-## Reviewer loop (every time the builder says a commit is ready)
+## Reviewer loop (continuous)
 
-1. Fetch and list what is new since your last verdict:
-
-   ```powershell
-   git fetch origin --tags
-   git log --oneline <last-reviewed-sha>..origin/perf/full-parity
-   ```
-
-2. For each new commit, oldest first:
-
-   ```powershell
-   git show --stat <sha>
-   git show <sha>
-   ```
-
-3. Check it out and verify it builds and tests clean:
-
-   ```powershell
-   git checkout --detach <sha>
-   cargo xtask policy
-   cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
-   cargo build --release -p victory
-   ```
-
-   Report the exact output of any failure. A test that needs the GPU or the
-   dump and skips is fine; say which ones skipped.
-
-4. Review against this checklist:
-
-   * **Scope** — the commit does one plan task (or one Fork Profile step) and
-     its message names it. No unrelated edits.
-   * **Asset policy** — no game bytes, dumps, captures, shader dumps, logs from
-     the game or derived data in the diff. Everything written at runtime goes
-     through `victory_core::ensure_outside_repo`.
-   * **Fork adaptation** — the task was classified (`absent` / `partial` /
-     `implemented-unverified` / `verified`) in `docs/fork-profile.md` before
-     code was written; working code was verified, not rewritten.
-   * **Plan review focus** (section "Review Focus" of the plan), where the
-     commit touches them:
-     1. A/B runs align on scene/shot marks and a diagnostics clock, not wall time.
-     2. A title CPU write during an in-flight copy-back wins over the GPU bytes.
-     3. No command allocator / slot reused before its fence completes.
-     4. Per-frame metrics are cheap and never force a GPU sync.
-     5. Harness output under `.victory-root` is refused.
-     6. No host memory released before the fence of its last use.
-     7. Placed textures released only on the title's own free/remap.
-     8. Write-watch path and its fallback are actually exercised.
-     9. DXR structures are counted in the residency budget.
-     10. No query readback inside a submission.
-   * **Defaults** — new behaviour that could change output is behind a switch
-     or proven safe; diagnostics switches only under the `diagnostics` feature.
-   * **Latency/frame-rate claims** — any claim of a speed-up names the
-     measurement (or says it is not measured yet). No parity claim without a
-     recorded run.
-
-5. Append a verdict to the review log, one block per commit:
+1. Run `git fetch origin`. Find builder commits you have not reviewed yet:
+   `git log --oneline <last-reviewed>..origin/perf/full-parity`.
+2. For each new builder commit, oldest first:
+   1. Read it with `git show <sha>`.
+   2. Check it out detached and run the gate commands above.
+   3. Review it against the checklist below.
+3. Write a verdict block in the review log:
 
    ```markdown
-   ## <sha> — <commit subject>
+   ## <sha> — <subject>
    Verdict: APPROVE | REQUEST CHANGES | BLOCK
-   Build/tests: <pass / failing command + output>
+   Gate: pass | <failing command + output>
    Findings:
-   - [severity: blocker|major|minor|nit] <file>:<line> — <problem> — <suggested fix>
+   - [blocker|major|minor|nit] <file>:<line> — <problem> — <fix>
+   Fixed by reviewer in: <sha on review/improvements> | —
    Safe to run on the game: yes | no (why)
    ```
 
-6. Tell the user the verdict. Do not push to `perf/full-parity`; if you want
-   to propose code, push a branch `review/<sha-short>` to the review remote.
+4. You may fix a finding yourself on `review/improvements`. Claim the file
+   first, and say which builder sha you fixed in the commit message.
+5. Between builder commits, improve existing code on `review/improvements`.
+   * Focus on hot paths: the submit step, memory copies, heap sync, write
+     watch, texture upload and pipeline creation.
+   * Also fix correctness problems, dead code and missing tests.
+   * Keep each improvement to one commit and one purpose.
+   * Write a log entry for each one, marked `Reviewer change` and including
+     the gate result.
+6. Never push to `perf/full-parity` or `upstream`.
 
-## Builder rules
+### Review checklist
 
-* Commit and push to `review` after **each** change:
-  `git push review perf/full-parity`.
-* Then stop and hand off to the reviewer. Read the review log before the next
-  task; fix every `REQUEST CHANGES` / `BLOCK` in a new commit (no force-push,
-  no history rewrite) and wait for re-review.
-* Never push to `upstream`.
+* **Scope.** The commit has one purpose, and its message names the plan task
+  or the reason.
+* **Asset policy.** The diff contains no game bytes, dumps, captures, shader
+  dumps, game logs or derived data. Anything written at run time goes through
+  `victory_core::ensure_outside_repo`.
+* **NVIDIA path.** The feature is probed before use. The path has a switch and
+  a logged fallback. No NVIDIA binaries are committed. The path has no
+  dependency on Ada-only features.
+* **Fork adaptation.** The task's state was recorded in
+  `docs/fork-profile.md` before the code was written. Working code was
+  verified, not rewritten.
+* **Plan "Review Focus" risks** (check the ones the commit touches):
+  * A/B runs align on scene and shot marks, not on the wall clock.
+  * A title CPU write during an in-flight copy-back wins.
+  * No allocator or slot is reused before its fence completes.
+  * Metrics never force a GPU sync.
+  * Output under `.victory-root` is refused.
+  * No memory is freed before the fence of its last use.
+  * Placed textures are freed only on the title's own free or remap.
+  * The write-watch fallback is exercised.
+  * DXR structures are counted in the budget.
+  * No query readback happens inside a submission.
+* **Performance claims.** Every speed-up names its measurement: the
+  `-Stats` log, the overlay, or the Stage 0 harness. If it is not measured
+  yet, the commit says so.
+
+## Builder loop
+
+1. Run `git fetch review` and `git merge review/review/improvements`. Read new
+   review-log entries and fix every `REQUEST CHANGES` or `BLOCK` first, in new
+   commits.
+2. Claim the files, make one change, pass the gate, commit and run
+   `git push review perf/full-parity`. Release the claim.
+3. Tell the user that the commit is ready for review. Only run it on the game
+   once its verdict says `Safe to run on the game: yes`.
+4. Never push to `upstream`. The public fork is created only when the user
+   says the gains are concrete.
