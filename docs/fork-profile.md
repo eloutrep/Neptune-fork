@@ -81,3 +81,37 @@ Planned for the unmodified fork, Series X path, same start and scene for every l
 ```
 
 Logs and CSVs stay outside the repository (next to the copied launcher).
+
+## Translation and offload work (2026-11-25)
+
+### Console CPU (Zen 2) → Intel
+
+Static scan of the user's `game_scarlett_master.exe` (`.text`, both copies identical):
+
+| Instruction | Sites | State |
+|---|---|---|
+| `clzero` loop | 6 | patched in place by Neptune (`patch_clzero_loop`) |
+| `clzero` single | ~5 | emulated per execution (3 bytes: too short for a jump) |
+| `monitorx` / `mwaitx` | 2 / 2 | patched in place by Neptune (`patch_wait`) |
+| `insertq` (imm) | 19 | **translated to a native trampoline**, commit 3cd3947 (`patch_insertq`) |
+| `rdpru` | 1 | emulated per execution; candidate if the counters show it hot |
+| `rdpid`, `extrq` | 0 | — |
+
+The log line "console CPU instructions emulated so far" gives the per-kind counts of a run.
+The next CPU step is chosen from those counts.
+
+### Console GPU (RDNA 2) → NVIDIA
+
+The shader translator is already NVIDIA-aware upstream (`victory-shader/src/emit/lower.rs`):
+console wave64 programs run as 32-lane NVIDIA waves where that is exact, else through an LDS
+exchange or the paired-lane form. The warm run refused 5 of 25,753 shaders (1,061 s).
+`VICTORY_WAVE_WHY=1` lists why a program keeps the slow forms. This is revisited once runs
+show shader time on the GPU matters (GPU busy is ~35 % upstream: the CPU is the limit).
+
+### CPU work that could go to the GPU — decision rules
+
+| Work | Where | GPU-able? | Do it when the baseline shows |
+|---|---|---|---|
+| Texture detile | `victory-gpu/src/texture.rs` `Staging::detile` → `victory-formats` `Layout::walk` (render thread) | yes: raw upload + compute swizzle (HLSL via `D3DCompile`, as `ambient.rs`) | `textures_ms` ≥ ~10 % of `ms_per_frame` in the last-half summary |
+| BCPack decode | `victory-hle/src/modules/dstorage.rs` → `victory-formats/src/bcpack.rs` (worker pool) | yes in principle (16 interleaved lanes by design); large | `bcpack_workers` near the worker count, or `staging_waits`/`waiting` high in the "dstorage: last 5 s" lines while frames dip |
+| zlib inflate | `dstorage.rs` `inflate` (worker pool, zlib-rs) | no (serial format) | — (stays on the CPU) |
