@@ -12,12 +12,19 @@
 # Latency: input_to_display_ms (input read since the previous present to the vblank the frame was shown at) and
 # input_to_display_pipelined_ms (the read one present earlier) bound input-to-photon; see frametime.rs.
 #
-# Cache: the pipeline library and early list (%LOCALAPPDATA%\victory\cache\pipelines) change
-# every run (each run saves what it compiled and drew with), so the first run after a warm or
-# a cache change is slower than the next. Compare runs only when summary.txt's "cache state at
-# start" lines match. Warm and measure from a normal shell: a process packaged by Windows
-# (an app sandbox) may have %LOCALAPPDATA% redirected into its own package folder, where the
-# game launched from elsewhere never sees the cache.
+# Cache: one shared persistent cache, -CacheDir (D:\NeptuneCache by default; passed to the game
+# as VICTORY_CACHE_DIR). It is outside %LOCALAPPDATA% on purpose: a process packaged by Windows
+# (an app sandbox, such as an agent's) has %LOCALAPPDATA% writes redirected into its own package
+# folder, where other launches never see them. Every run adds to it: translated shaders
+# (shaders\, one file per translation) and the pipeline library and early list (pipelines\,
+# saved by each run with what it compiled and drew with). After a translator change, warm into
+# it: $env:VICTORY_CACHE_DIR='D:\NeptuneCache'; $env:VICTORY_GAME_DIR='<dump>'; victory.exe warm
+#
+# Comparable runs need the same pipeline state at start: each run saves the pipelines it started
+# from in <run>\pipelines-start (with hashes in run.txt). For an A/B pair, give the second run
+# -PipelinesFrom <first run>\pipelines-start: that state is put back first. The shared cache
+# keeps whatever the last run saved, so nothing compiled is lost. Compare runs only when
+# summary.txt's "cache state at start" lines match.
 #
 # Rules for comparable runs: same -Game, same console mode, same -Minutes, nothing else heavy
 # running (no cargo build by either agent), the game window left alone (auto-A taps through the
@@ -28,7 +35,9 @@ param(
   [string]$RunDir = 'C:\Users\eloit\Documents\NeptuneRun',   # holds victory.exe and play-zm.ps1
   [int]$Minutes = 8,
   [switch]$SeriesX,
-  [string]$Env = ''                                        # extra 'NAME=value;...', after the 12 GB defaults
+  [string]$Env = '',                                       # extra 'NAME=value;...', after the 12 GB defaults
+  [string]$CacheDir = 'D:\NeptuneCache',                   # the shared persistent cache ('' : the game's default)
+  [string]$PipelinesFrom = ''                              # a folder of pipeline files to start from (A/B pairs)
 )
 $ErrorActionPreference = 'Stop'
 $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -67,6 +76,25 @@ $driver = (& nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>
   "minutes: $Minutes"
   "env: $envs"
 ) | Set-Content (Join-Path $out 'run.txt')
+
+# The shared cache, the pipeline state put back for an A/B pair, and the state this run starts from.
+if ($CacheDir) {
+  $env:VICTORY_CACHE_DIR = $CacheDir
+  $pipes = Join-Path $CacheDir 'pipelines'
+  New-Item -ItemType Directory -Force $pipes | Out-Null
+  if ($PipelinesFrom) {
+    if (-not (Test-Path (Join-Path $PipelinesFrom 'host-pipelines.bin'))) { throw "no host-pipelines.bin in $PipelinesFrom" }
+    Get-ChildItem $pipes -File | Remove-Item -Force
+    Copy-Item (Join-Path $PipelinesFrom '*') $pipes -Force
+  }
+  $start = Join-Path $out 'pipelines-start'
+  New-Item -ItemType Directory -Force $start | Out-Null
+  Copy-Item (Join-Path $pipes '*') $start -Force -ErrorAction SilentlyContinue
+  $shaderFiles = @(Get-ChildItem (Join-Path $CacheDir 'shaders') -Recurse -File -ErrorAction SilentlyContinue).Count
+  $lines = @("cache dir: $CacheDir", "pipelines put back from: $(if ($PipelinesFrom) { $PipelinesFrom } else { '-' })", "shader cache files at start: $shaderFiles")
+  foreach ($f in Get-ChildItem $start -File) { $lines += "pipelines-start $($f.Name): $($f.Length) bytes, sha256 $((Get-FileHash $f.FullName -Algorithm SHA256).Hash)" }
+  $lines | Add-Content (Join-Path $out 'run.txt')
+}
 
 $env:VICTORY_FRAMETIME_DUMP = Join-Path $out 'frametime.csv'
 if (-not $env:VICTORY_LOG) { $env:VICTORY_LOG = 'victory_gpu=info,victory_loader=info,warn' }

@@ -219,7 +219,7 @@ commit. The builder keeps building meanwhile, except while a run is live.
   shaders again before measuring:
 
   ```powershell
-  $env:VICTORY_GAME_DIR='C:\Users\eloit\Downloads\mondump'; C:\Users\eloit\Documents\NeptuneRun\victory.exe warm
+  $env:VICTORY_CACHE_DIR='D:\NeptuneCache'; $env:VICTORY_GAME_DIR='C:\Users\eloit\Downloads\mondump'; C:\Users\eloit\Documents\NeptuneRun\victory.exe warm
   ```
 
 * **Measure with the repository's tool**, using the same arguments as the
@@ -230,8 +230,18 @@ commit. The builder keeps building meanwhile, except while a run is live.
   ```
 
   It writes `C:\Users\eloit\Documents\NeptuneRun\runs\<tag>\`, containing
-  `summary.txt`, `frametime.csv`, `memwatch.csv`, the stats log and
-  `run.txt`.
+  `summary.txt`, `frametime.csv`, `memwatch.csv`, the stats log,
+  `run.txt` and `pipelines-start\` (the pipeline state the run began from).
+* **One shared persistent cache: `D:\NeptuneCache`** (set by measure.ps1
+  as `VICTORY_CACHE_DIR`; use it for every warm and run, from any agent).
+  It is outside `%LOCALAPPDATA%` because an agent running inside a packaged
+  app has `%LOCALAPPDATA%` writes redirected into its own sandbox. Every run
+  adds to it: newly translated shaders, and the pipeline library and
+  early-pipeline list. Do not delete or reset it. For an A/B pair, start
+  the second run from the first run's state:
+  `-PipelinesFrom C:\Users\eloit\Documents\NeptuneRun\runs\<first tag>\pipelines-start`.
+  base2's warm pipeline state is the seed (also in
+  `runs\base2-pagefile16-e24530c-181714\pipeline-cache-start`).
 * **Compare against the baseline** in `runs\base\summary.txt`. Use the
   "last half" block for fps, `ms_per_frame`, the p95 frame time and the
   prepare/GPU/copy-back split, and also compare peak memory and the log
