@@ -12,6 +12,13 @@
 # Latency: the dump's input_age_ms, present_to_display_ms and queued_presents
 # (crates/victory-gpu/src/frametime.rs); their sum is a lower bound of input-to-photon.
 #
+# Cache: the pipeline library and early list (%LOCALAPPDATA%\victory\cache\pipelines) change
+# every run (each run saves what it compiled and drew with), so the first run after a warm or
+# a cache change is slower than the next. Compare runs only when summary.txt's "cache state at
+# start" lines match. Warm and measure from a normal shell: a process packaged by Windows
+# (an app sandbox) may have %LOCALAPPDATA% redirected into its own package folder, where the
+# game launched from elsewhere never sees the cache.
+#
 # Rules for comparable runs: same -Game, same console mode, same -Minutes, nothing else heavy
 # running (no cargo build by either agent), the game window left alone (auto-A taps through the
 # start screens). Different driver = new baseline.
@@ -158,10 +165,18 @@ $log = Join-Path $out "stats$Tag.log"
 if (Test-Path $log) {
   $s.Add('')
   $s.Add('log markers:')
-  foreach ($pat in 'console CPU instructions emulated', 'removed', 'mesh', 'upload heap', 'panic', 'presenting to a window') {
+  foreach ($pat in 'console CPU instructions emulated', 'removed', 'mesh', 'upload heap', 'panic', 'presenting to a window',
+    'host pipeline library saved', 'dstorage: last') {
     $hit = Select-String -Path $log -SimpleMatch $pat | Select-Object -Last 1
     $count = @(Select-String -Path $log -SimpleMatch $pat).Count
     if ($hit) { $s.Add(("  [{0}] x{1}: {2}" -f $pat, $count, $hit.Line.Trim().Substring(0, [math]::Min(300, $hit.Line.Trim().Length)))) }
+  }
+  # The cache state the run started from: runs are comparable only when these match.
+  $s.Add('')
+  $s.Add('cache state at start (compare these before comparing runs):')
+  foreach ($pat in 'host pipeline library loaded', 'title pipelines to start early', 'shaders from the cache and translated so far') {
+    $hit = Select-String -Path $log -SimpleMatch $pat | Select-Object -First 1
+    if ($hit) { $s.Add(("  [{0}]: {1}" -f $pat, $hit.Line.Trim().Substring(0, [math]::Min(300, $hit.Line.Trim().Length)))) } else { $s.Add("  [$pat]: not found") }
   }
 }
 $s.Add('')
