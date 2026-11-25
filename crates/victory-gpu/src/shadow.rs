@@ -321,15 +321,38 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        let held = CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed) - size;
+        // (Builder) Said as the budget refusal above is: this one was silent, and a buffer
+        // turned down here is searched for shader writes on the CPU for as long as the title
+        // keeps it (base2: ~135 MB a frame in copies of 1 MiB or more, no budget refusal
+        // logged). The first 64, then every 32nd.
+        let n = CARD_CAPPED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = CARD_CAPPED[1].fetch_add(size, Ordering::Relaxed) + size;
+        if n <= 64 || n.is_multiple_of(32) {
+            tracing::info!(
+                "no card copy for a title buffer of {} KiB: the copies made hold {} MB of at most {} MB \
+                 (VICTORY_CARD_BUFFERS_MB); {} buffers turned down by that limit so far ({} MB), frame {}",
+                size >> 10,
+                held >> 20,
+                most >> 20,
+                n,
+                bytes >> 20,
+                crate::frame::current()
+            );
+        }
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        tracing::info!("no card copy for a title buffer of {} KiB: the card's buffer could not be made", size >> 10);
     }
     buffer
 }
+
+/// (Builder) Title buffers turned down for a card copy by [`card_limits`]' second number (the
+/// most bytes of copies), since the start, and their bytes.
+static CARD_CAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The most bytes of windows outside buffers whose copies go to the card's
 /// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
