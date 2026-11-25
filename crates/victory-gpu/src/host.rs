@@ -7661,15 +7661,18 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    let timed = crate::frametime::part_start();
     // (Neptune) The plain copy first (`fast_copy`); the kernel's where a page is missing.
     // Below `FAST_LEAST` bytes it is a readability probe (`texture::readable`): the kernel's
     // read answers it without a fault, and a probe may land on a guard page.
     if dst.len() >= FAST_LEAST && fast_copy(src, dst.as_mut_ptr(), dst.len()) {
+        crate::frametime::part_end(crate::frametime::Part::TitleRead, timed, dst.len());
         return true;
     }
     let ok = read(src, dst.as_mut_ptr(), dst.len());
     // The kernel's read may itself have spent the guard of a page the plain copy met.
     rearm_guard(FAST_GUARDED.with(|page| page.replace(0)));
+    crate::frametime::part_end(crate::frametime::Part::TitleRead, timed, dst.len());
     ok
 }
 
@@ -7854,7 +7857,9 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         // destination.
         unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
     };
+    let timed = crate::frametime::part_start();
     if len == 0 || write(dst as usize, len) {
+        crate::frametime::part_end(crate::frametime::Part::TitleWrite, timed, len);
         return;
     }
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
@@ -7864,6 +7869,7 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
             });
         }
     });
+    crate::frametime::part_end(crate::frametime::Part::TitleWrite, timed, len);
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of

@@ -134,7 +134,8 @@ if (Test-Path $csv) {
       $s.Add("== $($part[0]): $($r.Count) intervals, $frames frames, dropped draws $dropped")
       foreach ($c in 'fps', 'ms_per_frame', 'frame_ms_max', 'cpu_prepare_ms', 'gpu_ms', 'gpu_pct', 'copies_ms',
         'textures_ms', 'copyback_ms', 'heap_ms', 'texture_refresh_ms', 'card_wait_ms', 'ram_mb', 'cpu_pct',
-        'input_age_ms', 'input_age_ms_max', 'present_to_display_ms', 'queued_presents', 'est_latency_ms') {
+        'input_age_ms', 'input_age_ms_max', 'present_to_display_ms', 'queued_presents', 'est_latency_ms',
+        'title_write_ms', 'title_write_calls', 'title_write_mb', 'title_read_ms', 'title_read_calls', 'title_read_mb', 'guards_ms', 'guards_calls') {
         $s.Add(('{0,-20} {1}' -f $c, (Stat $r $c)))
       }
     }

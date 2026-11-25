@@ -1606,6 +1606,12 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    let timed = crate::frametime::part_start();
+    writing_untimed(at, len);
+    crate::frametime::part_end(crate::frametime::Part::Guards, timed, len);
+}
+
+fn writing_untimed(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
     // (Neptune) Nothing guarded there (most of the copy-back's writes): looked at beside the

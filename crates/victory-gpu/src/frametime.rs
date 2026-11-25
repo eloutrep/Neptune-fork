@@ -82,6 +82,7 @@ fn file() -> Option<&'static Mutex<std::fs::File>> {
                 let _ = file.write_all(HEADER.as_bytes());
                 let _ = file.flush();
                 tracing::info!(path = %path.display(), "frametime dump");
+                PARTS_ON.store(true, Ordering::Relaxed);
                 Some(Mutex::new(file))
             }
             Err(error) => {
@@ -99,7 +100,9 @@ copyback_ms,copyback_mb,draws,dropped,making,indirect,heap_passes,heap_ms,\
 texture_refresh_ms,card_passes,card_compares,card_sent_mb,card_ranges,\
 card_pieces,card_fetched,card_fetched_mb,card_waits,card_wait_ms,\
 twins_into_depth,twins_into_colour,depth_planes,ram_mb,cpu_pct,\
-input_age_ms,input_age_ms_max,present_to_display_ms,queued_presents\n";
+input_age_ms,input_age_ms_max,present_to_display_ms,queued_presents,\
+title_write_ms,title_write_calls,title_write_mb,title_read_ms,title_read_calls,title_read_mb,\
+guards_ms,guards_calls\n";
 
 /// The `#` block a dump starts with: the machine and the switches, so a file
 /// from another PC can be compared and reproduced. `pandas.read_csv(...,
@@ -441,6 +444,56 @@ fn take_latency() -> (f64, f64, f64, f64) {
     (input, if input_n == 0 { f64::NAN } else { input_max }, display, queued)
 }
 
+// ---- Where copy-back time goes ------------------------------------------
+//
+// Timed for every caller, not only the copy-back, while the dump is on:
+// * `TitleWrite`: `host::write_mapped`, host bytes into title memory through
+//   the kernel (`NtWriteVirtualMemory` / `WriteProcessMemory`);
+// * `TitleRead`: `host::read_into`, title memory read (plain copy, or the
+//   kernel's read where a page is missing);
+// * `Guards`: `watch::writing`, the guards opened before such a write.
+// Per frame: ms, calls, MB.
+
+/// A timed part of the copy-back ([`part_start`], [`part_end`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    TitleWrite = 0,
+    TitleRead = 1,
+    Guards = 2,
+}
+
+/// Per part: microseconds, calls, bytes.
+static PARTS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// Set once the dump's file is open: a plain load, so timing never runs the dump's lazy
+/// set-up (environment, allocation) from whatever thread or handler reads title memory.
+static PARTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The start of a timed part, `None` while the dump is off (then nothing is timed).
+pub(crate) fn part_start() -> Option<Instant> {
+    PARTS_ON.load(Ordering::Relaxed).then(Instant::now)
+}
+
+/// Ends a part [`part_start`] began, of `bytes` bytes.
+pub(crate) fn part_end(part: Part, started: Option<Instant>, bytes: usize) {
+    let Some(started) = started else {
+        return;
+    };
+    let p = &PARTS[part as usize];
+    p[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    p[1].fetch_add(1, Ordering::Relaxed);
+    p[2].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// Per part, per frame over `frames`: (ms, calls, MB); resets them.
+fn take_parts(frames: f64) -> [(f64, f64, f64); 3] {
+    let frames = if frames > 0.0 { frames } else { f64::NAN };
+    std::array::from_fn(|i| {
+        let [us, calls, bytes] = [0, 1, 2].map(|k| PARTS[i][k].swap(0, Ordering::Relaxed) as f64);
+        (us / 1e3 / frames, calls / frames, bytes / 1e6 / frames)
+    })
+}
+
 /// The worst and average frame in the interval, in milliseconds, and how
 /// many frames were timed; resets them.
 pub(crate) fn take_interval() -> (f64, f64, u64) {
@@ -554,9 +607,12 @@ pub(crate) fn record(r: &Row) {
         ram_mb = r.ram_mb,
         cpu_pct = r.cpu_pct,
     );
+    let [w, rd, g] = take_parts(r.frames);
     let _ = writeln!(
         file,
-        ",{input_age_ms:.3},{input_age_ms_max:.3},{present_to_display_ms:.3},{queued_presents:.3}"
+        ",{input_age_ms:.3},{input_age_ms_max:.3},{present_to_display_ms:.3},{queued_presents:.3},\
+         {:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+        w.0, w.1, w.2, rd.0, rd.1, rd.2, g.0, g.1
     );
     let _ = file.flush();
 }
