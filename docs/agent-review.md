@@ -180,3 +180,49 @@ cd C:\Users\eloit\Documents\GitRepository\NeptuneFork-reviewer; git config core.
    once its verdict says `Safe to run on the game: yes`.
 4. Never push to `upstream`. The public fork is created only when the user
    says the gains are concrete.
+
+## Game test runs (reviewer's job)
+
+The reviewer runs the game on the user's PC to measure each approved builder
+commit. The builder keeps building meanwhile, except while a run is live.
+
+* **Run lock.** Before launching, write
+  `RUN — reviewer — <tag> — <time>` at the top of `NeptuneFork-claims.md`,
+  and remove the line afterwards. While that line is there, neither agent runs
+  `cargo build`, `cargo test` or anything else heavy, because the game is
+  CPU-bound and the numbers would be wrong.
+* **Only approved commits.** Run only commits whose verdict says
+  `Safe to run on the game: yes`.
+* **Build what you measure.** Check out the commit in your clone and run
+  `cargo build --release -p victory`. Then copy `target\release\victory.exe`
+  and `tools\play-zm.ps1` into `C:\Users\eloit\Documents\NeptuneRun`.
+* **Translate shaders when needed.** If the commit changes `victory-shader`
+  or `victory-pipeline` code or the translator's switches, translate the
+  shaders again before measuring:
+
+  ```powershell
+  $env:VICTORY_GAME_DIR='C:\Users\eloit\Downloads\mondump'; C:\Users\eloit\Documents\NeptuneRun\victory.exe warm
+  ```
+
+* **Measure with the repository's tool**, using the same arguments as the
+  baseline:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File <your clone>\tools\measure.ps1 -Tag <short-sha> -SeriesX -Minutes 8
+  ```
+
+  It writes `C:\Users\eloit\Documents\NeptuneRun\runs\<tag>\`, containing
+  `summary.txt`, `frametime.csv`, `memwatch.csv`, the stats log and
+  `run.txt`.
+* **Compare against the baseline** in `runs\base\summary.txt`. Use the
+  "last half" block for fps, `ms_per_frame`, the p95 frame time and the
+  prepare/GPU/copy-back split, and also compare peak memory and the log
+  markers.
+* **Record the result.** Add a `Run <tag>` block to the review log with:
+  * the summary lines that changed;
+  * any device removal, panic or early exit;
+  * your judgement: `better` / `same` / `worse` / `broken`.
+
+  A `worse` or `broken` result counts as a `REQUEST CHANGES` on that commit.
+* **Leave the game alone during a run.** Auto-A taps through the start
+  screens. Do not move or click the game window while it runs.

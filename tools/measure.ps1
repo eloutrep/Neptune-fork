@@ -1,0 +1,154 @@
+# One measured game run with the repository's own tools, for A/B comparisons.
+#
+#   .\measure.ps1 -Tag base -SeriesX
+#   .\measure.ps1 -Tag c89fc475 -SeriesX -Env 'VICTORY_SOMETHING=1'
+#
+# Uses play-zm.ps1 -Stats (the log), VICTORY_FRAMETIME_DUMP (frame time split into prepare, GPU,
+# copies, textures, copy-back, card waits, plus the worst and average frame of each interval)
+# and memwatch.ps1 (RAM, commit, paging, VRAM every 2 s). It stops the game after -Minutes and
+# writes summary.txt next to the raw files. Everything goes to <RunDir>\runs\<Tag>, outside the
+# repository (docs/asset-policy.md): the game's logs are derived data.
+#
+# Latency: the repository has no latency metric yet; summary.txt says so instead of guessing.
+#
+# Rules for comparable runs: same -Game, same console mode, same -Minutes, nothing else heavy
+# running (no cargo build by either agent), the game window left alone (auto-A taps through the
+# start screens). Different driver = new baseline.
+param(
+  [Parameter(Mandatory = $true)][string]$Tag,
+  [string]$Game = 'C:\Users\eloit\Downloads\mondump\game_scarlett_master.exe',
+  [string]$RunDir = 'C:\Users\eloit\Documents\NeptuneRun',   # holds victory.exe and play-zm.ps1
+  [int]$Minutes = 8,
+  [switch]$SeriesX,
+  [string]$Env = ''                                        # extra 'NAME=value;...', after the 12 GB defaults
+)
+$ErrorActionPreference = 'Stop'
+$inv = [Globalization.CultureInfo]::InvariantCulture
+
+$out = Join-Path $RunDir (Join-Path 'runs' $Tag)
+# Refuse an output folder inside a VIctory source tree.
+$probe = $out
+while ($probe) {
+  if (Test-Path (Join-Path $probe '.victory-root')) { throw "refusing to write inside a source tree: $probe" }
+  $parent = Split-Path $probe -Parent
+  if ($parent -eq $probe) { break }
+  $probe = $parent
+}
+if (Test-Path $out) { throw "$out exists; pick a new -Tag" }
+New-Item -ItemType Directory -Force $out | Out-Null
+if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'victory.exe is already running' }
+foreach ($f in 'victory.exe', 'play-zm.ps1') {
+  if (-not (Test-Path (Join-Path $RunDir $f))) { throw "missing $f in $RunDir" }
+}
+
+# A 12 GB card: the launcher's draw-data pools are sized for 16 GB.
+$envs = 'VICTORY_CARD_WINDOWS_MB=3072;VICTORY_CARD_BUFFERS_MB=1024'
+if ($Env) { $envs = "$envs;$Env" }
+
+$repo = Split-Path $PSScriptRoot -Parent
+$sha = (& git -C $repo rev-parse --short HEAD 2>$null)
+$exeHash = (Get-FileHash (Join-Path $RunDir 'victory.exe') -Algorithm SHA256).Hash
+$driver = (& nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>$null)
+@(
+  "tag: $Tag"
+  "date: $((Get-Date).ToString('s'))"
+  "repo commit: $sha"
+  "victory.exe sha256: $exeHash"
+  "gpu: $driver"
+  "mode: $(if ($SeriesX) { 'series-x' } else { 'launcher default' })"
+  "minutes: $Minutes"
+  "env: $envs"
+) | Set-Content (Join-Path $out 'run.txt')
+
+$env:VICTORY_FRAMETIME_DUMP = Join-Path $out 'frametime.csv'
+if (-not $env:VICTORY_LOG) { $env:VICTORY_LOG = 'victory_gpu=info,victory_loader=info,warn' }
+
+$mw = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @(
+  '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'memwatch.ps1')`"", '-Out', "`"$(Join-Path $out 'memwatch.csv')`"")
+
+$argv = @('-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $RunDir 'play-zm.ps1')`"",
+  '-Game', "`"$Game`"", '-Stats', '-Tag', $Tag, '-Env', "`"$envs`"")
+if ($SeriesX) { $argv += '-SeriesX' }
+$launcher = Start-Process powershell -PassThru -WorkingDirectory $RunDir -ArgumentList $argv
+
+$deadline = (Get-Date).AddMinutes(3)
+while (-not (Get-Process victory -ErrorAction SilentlyContinue)) {
+  if ((Get-Date) -gt $deadline -or $launcher.HasExited) { throw 'victory.exe did not start' }
+  Start-Sleep 1
+}
+$started = Get-Date
+"started $($started.ToString('T')); stopping after $Minutes min"
+$stop = $started.AddMinutes($Minutes)
+$crashed = $false
+while ((Get-Date) -lt $stop) {
+  if (-not (Get-Process victory -ErrorAction SilentlyContinue)) { $crashed = $true; break }
+  Start-Sleep 5
+}
+$ranFor = ((Get-Date) - $started).TotalMinutes
+Get-Process victory -ErrorAction SilentlyContinue | Stop-Process -Force
+$launcher.WaitForExit(30000) | Out-Null
+$mw.WaitForExit(15000) | Out-Null
+foreach ($f in "stats$Tag.log", "stats$Tag.log.out") {
+  $p = Join-Path $RunDir $f
+  if (Test-Path $p) { Move-Item $p $out }
+}
+
+# ---- summary ----
+$s = New-Object System.Collections.Generic.List[string]
+$s.Add("run: $Tag  ($([math]::Round($ranFor, 1)) min$(if ($crashed) { ', EXITED EARLY' }))")
+$csv = Join-Path $out 'frametime.csv'
+if (Test-Path $csv) {
+  $rows = Get-Content $csv | Where-Object { $_ -and -not $_.StartsWith('#') } | ConvertFrom-Csv
+  $rows = @($rows | Where-Object { [double]::Parse($_.frames, $inv) -gt 0 })
+  if ($rows.Count -gt 0) {
+    function Stat([object[]]$r, [string]$col) {
+      $v = @($r | ForEach-Object { [double]::Parse($_.$col, $inv) })
+      if ($v.Count -eq 0) { return 'n/a' }
+      $sorted = $v | Sort-Object
+      $avg = ($v | Measure-Object -Average).Average
+      $p50 = $sorted[[int][math]::Floor(0.5 * ($sorted.Count - 1))]
+      $p95 = $sorted[[int][math]::Floor(0.95 * ($sorted.Count - 1))]
+      [string]::Format($inv, 'avg {0,8:F1}  p50 {1,8:F1}  p95 {2,8:F1}  max {3,8:F1}', $avg, $p50, $p95, $sorted[-1])
+    }
+    # The last half of the run: past boot, menus and the first streaming.
+    $late = @($rows | Select-Object -Last ([math]::Max(1, [int]($rows.Count / 2))))
+    foreach ($part in @(@('all rows', $rows), @('last half', $late))) {
+      $r = $part[1]
+      $frames = ($r | ForEach-Object { [double]::Parse($_.frames, $inv) } | Measure-Object -Sum).Sum
+      $dropped = ($r | ForEach-Object { [double]::Parse($_.dropped, $inv) } | Measure-Object -Sum).Sum
+      $s.Add('')
+      $s.Add("== $($part[0]): $($r.Count) intervals, $frames frames, dropped draws $dropped")
+      foreach ($c in 'fps', 'ms_per_frame', 'frame_ms_max', 'cpu_prepare_ms', 'gpu_ms', 'gpu_pct', 'copies_ms',
+        'textures_ms', 'copyback_ms', 'heap_ms', 'texture_refresh_ms', 'card_wait_ms', 'ram_mb', 'cpu_pct') {
+        $s.Add(('{0,-20} {1}' -f $c, (Stat $r $c)))
+      }
+    }
+  } else { $s.Add('frametime.csv has no frames') }
+} else { $s.Add('no frametime.csv') }
+
+$mem = Join-Path $out 'memwatch.csv'
+if (Test-Path $mem) {
+  $m = @(Import-Csv $mem)
+  if ($m.Count) {
+    $s.Add('')
+    foreach ($c in 'private_gb', 'commit_free_gb', 'hard_faults_per_s', 'vram_used_gb') {
+      $v = $m | ForEach-Object { [double]::Parse($_.$c, $inv) } | Measure-Object -Maximum -Minimum -Average
+      $s.Add([string]::Format($inv, '{0,-20} min {1,8:F2}  avg {2,8:F2}  max {3,8:F2}', $c, $v.Minimum, $v.Average, $v.Maximum))
+    }
+  }
+}
+
+$log = Join-Path $out "stats$Tag.log"
+if (Test-Path $log) {
+  $s.Add('')
+  $s.Add('log markers:')
+  foreach ($pat in 'console CPU instructions emulated', 'removed', 'mesh', 'upload heap', 'panic', 'presenting to a window') {
+    $hit = Select-String -Path $log -SimpleMatch $pat | Select-Object -Last 1
+    $count = @(Select-String -Path $log -SimpleMatch $pat).Count
+    if ($hit) { $s.Add(("  [{0}] x{1}: {2}" -f $pat, $count, $hit.Line.Trim().Substring(0, [math]::Min(300, $hit.Line.Trim().Length)))) }
+  }
+}
+$s.Add('')
+$s.Add('latency: not measured (no latency metric in the repository yet)')
+$s | Set-Content (Join-Path $out 'summary.txt')
+$s
