@@ -1897,10 +1897,13 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 #[cfg(windows)]
 fn pressure_victims(video: Option<[u64; 4]>) -> Vec<usize> {
     use std::sync::atomic::Ordering::Relaxed;
-    let (Some(percent), Some([budget, used, ..])) = (evict_percent(), video) else {
+    let Some([budget, used, ..]) = video else {
         return Vec::new();
     };
-    let need = excess(budget, used, percent);
+    let mut need = evict_percent().map_or(0, |percent| excess(budget, used, percent));
+    if queue_evict() {
+        need = need.max(queue_need(budget, used));
+    }
     if need == 0 {
         return Vec::new();
     }
@@ -2061,7 +2064,9 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
-    slot_evict(video, idle_ms, IDLE_FRAMES);
+    // What this pass let go is not out of `used` yet (it is retired behind the running
+    // submissions): the slot pass is told, so the two do not both cover it.
+    slot_evict(video, idle_ms, IDLE_FRAMES, bytes);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2104,6 +2109,57 @@ fn slot_evict_settings() -> Option<(u64, u64)> {
     })
 }
 
+/// The most a [`slot_evict`] pass lets go when `VICTORY_SLOT_EVICT_MB` does not say.
+#[cfg(windows)]
+const SLOT_EVICT_CAP: u64 = 512 << 20;
+
+/// (Builder) `VICTORY_TEXTURE_EVICT=1`: both evictions under pressure ([`pressure_victims`],
+/// [`slot_evict`]) also take as many idle copies as the texture queue's own line asks for
+/// ([`queue_need`]), whether or not their own switches are on. Their percent lines counted the
+/// card's use alone, while the queue ([`room`]) counts use plus the room kept for render
+/// targets and buffer copies against its line: on a 12 GB card the queue was refused at about
+/// 82 % of the budget in use, before an eviction at 85 % ever began (runs claude-be37372 and
+/// claude-be37372-evict85: 312 and 77 refusals, nothing evicted, 2.6 GB of idle copies held
+/// by slots). Off by default.
+#[cfg(windows)]
+fn queue_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_TEXTURE_EVICT").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                headroom_mb = queue_headroom() >> 20,
+                "idle texture copies are let go to keep the texture queue under its line (VICTORY_TEXTURE_EVICT)"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORY_TEXTURE_EVICT_HEADROOM_MB` (256): how far under its line the queue is kept, so it
+/// has room to make copies before the next sweep.
+#[cfg(windows)]
+fn queue_headroom() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_EVICT_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).min(4096)
+    }) << 20
+}
+
+/// The bytes to let go for the texture queue to stand `headroom` under its line: the card's
+/// `used`, plus the room kept for render targets and card copies (`kept`), plus `headroom`,
+/// over `percent` of `budget` ([`room`]'s own test).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn queue_need_of(budget: u64, used: u64, kept: u64, percent: u64, headroom: u64) -> u64 {
+    (used + kept + headroom).saturating_sub(budget / 100 * percent)
+}
+
+/// [`queue_need_of`] for the card now.
+#[cfg(windows)]
+fn queue_need(budget: u64, used: u64) -> u64 {
+    queue_need_of(budget, used, crate::shadow::card_room_kept() + targets_room_kept(), room_percent(), queue_headroom())
+}
+
 /// How many bytes a [`slot_evict`] pass lets go: the excess over `percent`
 /// of the budget, at most `cap`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2123,12 +2179,17 @@ fn slot_need(budget: u64, used: u64, percent: u64, cap: u64) -> u64 {
 /// (`crate::host::retire`). A draw that reads a slot makes the copy again
 /// from title memory ([`hosted`]).
 #[cfg(windows)]
-fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, freed: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (Some((percent, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
+    let Some([budget, used, ..]) = video else {
         return;
     };
-    let need = slot_need(budget, used, percent, cap);
+    let settings = slot_evict_settings();
+    let cap = settings.map_or(SLOT_EVICT_CAP, |(_, cap)| cap);
+    let mut need = settings.map_or(0, |(percent, cap)| slot_need(budget, used, percent, cap));
+    if queue_evict() {
+        need = need.max(queue_need(budget, used).saturating_sub(freed).min(cap));
+    }
     if need == 0 {
         return;
     }
@@ -3275,6 +3336,23 @@ mod tests {
         assert_eq!(super::slot_need(1000, 900, 80, 50), 50);
         assert_eq!(super::slot_need(1000, 820, 80, 50), 20);
         assert_eq!(super::slot_need(1000, 800, 80, 50), 0);
+    }
+
+    /// The queue's own test counts the room kept for targets and buffer copies: eviction for
+    /// the queue starts where the queue is refused, not at a share of the card's use alone.
+    #[test]
+    fn queue_eviction_need_counts_the_room_kept() {
+        const MB: u64 = 1 << 20;
+        // claude-be37372-evict85's numbers: budget 10,421 MB, 8,625 MB in use, ~1,023 MB kept
+        // for targets, line at 90 %: refused (8,625 + 1,023 > 9,378), though use is 83 %.
+        let (budget, used, kept) = (10_421 * MB, 8_625 * MB, 1_023 * MB);
+        let line = budget / 100 * 90;
+        assert!(used + kept > line, "the queue is refused here");
+        assert_eq!(super::excess(budget, used, 85), 0, "an 85 % eviction would not start");
+        assert_eq!(super::queue_need_of(budget, used, kept, 90, 0), used + kept - line);
+        assert_eq!(super::queue_need_of(budget, used, kept, 90, 256 * MB), used + kept + 256 * MB - line);
+        // Well under the line, headroom and all: nothing to let go.
+        assert_eq!(super::queue_need_of(budget, 6_000 * MB, kept, 90, 256 * MB), 0);
     }
 
     #[test]
