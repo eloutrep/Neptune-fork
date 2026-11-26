@@ -8660,6 +8660,7 @@ impl Host {
             }
             let before = crate::frametime::before_present();
             present(p);
+            crate::frametime::count_present();
             crate::frametime::presented(&p.swap_chain, before);
             wait_for_room(p.waitable.as_ref());
             p.meter.frame(p.hwnd);

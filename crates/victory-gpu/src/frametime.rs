@@ -339,6 +339,20 @@ pub(crate) fn tick() {
 // Their sum, `input_age_ms + present_to_display_ms`, is an estimated
 // input-to-photon lower bound; the scan-out and the display add the rest.
 
+/// Frames presented since the start, dump or no dump: what a stall watch looks at
+/// (`victory_loader::dump_stacks_on_stall`).
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a presented frame (every present, whether the dump is on or not).
+pub(crate) fn count_present() {
+    PRESENTED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Frames presented since the start.
+pub fn presents() -> u64 {
+    PRESENTED.load(Ordering::Relaxed)
+}
+
 /// QPC when the title first read input since the previous present (0: none).
 static INPUT_READ_QPC: AtomicU64 = AtomicU64::new(0);
 static INPUT_AGE_SUM_US: AtomicU64 = AtomicU64::new(0);
