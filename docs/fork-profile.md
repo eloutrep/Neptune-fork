@@ -158,3 +158,37 @@ This is attribution for the remaining preparation cost, not a speed-up claim.
 Request a run with `VICTORY_PREP_TIMING=1` and the other performance switches at
 their control values before choosing another preparation optimization. Keep
 `VICTORY_GPU_TIMING` unset because that diagnostic changes overlap behavior.
+
+## RYUKI-base frame-rate task ledger (2026-11-26)
+
+Base: RYUKI-7900XT 2f546ea plus Claude's 633d574, branch
+`codex/framerate-ryuki`. Old Neptune experiments above are historical;
+watch-index is stashed on the old base and is not ported here.
+
+| Task | Existing state before implementation | Evidence | Action |
+|---|---|---|---|
+| Compilation overlap at THIN pipeline binding | partial: PSOs compile on workers, but THIN records bind calls without notifying those workers; unknown PSOs can start only when the translated draw asks for them | ryuki-7900xt-2 usual-frame samples: slow Present 211.5 ms / pipeline waits 494.7 ms versus fast 35.3 / 2.0; pipeline made/loaded framelog counters are unimplemented | opt-in asynchronous compilation hint at recording-time bind/reset; retain original readiness, budget, cache and shader semantics; runtime gain unmeasured |
+
+NVIDIA compatibility audit: host wave sizes are probed and feed the existing
+wave64-to-wave32/DXIL translator; AMD-native float shortcuts and oversized
+indirect dispatch are vendor gated. This task advances existing NVIDIA-compatible
+PSO compilation, without changing shader arithmetic or claiming a new ISA port.
+Claude owns texture and commit-memory work on this base.
+
+### Recording-time pipeline compilation experiment
+
+`VICTORY_PIPELINE_BIND_AHEAD=1` hints compilation when a valid THIN recording
+binds or resets with a pipeline. The default is off. Existing compiler workers
+queue the work at EARLY priority; an actual draw can promote it to REQUESTED.
+The hint does not set the pipeline's used bit, add it to the next-run early
+book as a drawn pipeline, wait for compilation, or compile inline if workers
+could not start. The recorded opcode and later draw/format/readiness checks
+are retained. Shader DXIL, arithmetic, cache keys and wait budgets are unchanged.
+
+A bound pipeline might never be drawn, or its eventual target formats might
+require a variant. Speculative work can therefore consume extra memory and
+compiler time. Test off/on with the same executable, D:\RyukiCache pipeline
+seed and route. Compare pipeline waiting, time in Present, GPU idle time,
+phase duration, commit headroom and dropped draws, not just the final FPS.
+Runtime benefit is unmeasured. The tested RYUKI baseline reports NVIDIA host
+waves min=32/max=32, selecting its existing NVIDIA-compatible wave lowering.

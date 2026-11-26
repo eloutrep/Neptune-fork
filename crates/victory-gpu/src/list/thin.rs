@@ -92,6 +92,7 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        crate::pipeline::recording_bind(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -514,6 +515,18 @@ fn record(handle: u64) -> [u64; RECORD] {
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
+/// Preserve the recorded method, while optionally starting its compiler now.
+extern "system" fn set_pipeline_ahead(this: This, pipeline: This) {
+    let recording = {
+        let f = front(this);
+        !f.closed && f.recording.is_some()
+    };
+    if recording {
+        crate::pipeline::recording_bind(pipeline);
+    }
+    set_pipeline(this, pipeline);
+}
+
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
@@ -827,7 +840,7 @@ const MINE: [(usize, *const ()); 50] = [
     (22, scissors as *const ()),
     (23, blend_factor as *const ()),
     (24, stencil_ref as *const ()),
-    (25, set_pipeline as *const ()),
+    (25, set_pipeline_ahead as *const ()),
     (26, barrier as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),

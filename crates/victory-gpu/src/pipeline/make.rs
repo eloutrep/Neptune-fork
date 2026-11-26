@@ -318,6 +318,24 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
+/// Start compilation early for a recorded bind, at background priority.
+/// No inline fallback: recording must not wait for driver compilation.
+pub(super) fn recording_bind(p: &Arc<Pending>) {
+    if p.left_out.is_some() || p.made.get().is_some() || p.queue_state.load(Ordering::Relaxed) >= EARLY {
+        return;
+    }
+    if !workers() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!("no pipeline workers: recording-time compile hints disabled; draws keep their normal fallback");
+        });
+        return;
+    }
+    // workers() is a OnceLock, so start cannot switch to its inline fallback.
+    // A later draw promotes EARLY to REQUESTED through the existing queue.
+    start(p, EARLY);
+}
+
 /// Whether the frame's budget is one for all threads together: a thread
 /// that waits takes what is left of it and gives back what it did not
 /// use. Counted only when a wait had ended, the budget was one per thread:
@@ -644,6 +662,37 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A recording can start compilation before any draw asks for the PSO,
+    /// without making that speculative pipeline part of the used set.
+    #[test]
+    fn recording_bind_compiles_without_marking_the_pipeline_used() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        recording_bind(&p);
+        assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(!p.used.load(Ordering::Relaxed));
+        let started = Instant::now();
+        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(!p.used.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn recording_bind_leaves_rejected_and_completed_pipelines_alone() {
+        let mut skipped = Pending::new(Vec::new(), None);
+        skipped.left_out = Some("test exclusion");
+        let skipped = Arc::new(skipped);
+        recording_bind(&skipped);
+        assert_eq!(skipped.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(skipped.made.get().is_none());
+        let made = Arc::new(Pending::new(Vec::new(), None));
+        assert!(made.made.set(None).is_ok());
+        recording_bind(&made);
+        assert_eq!(made.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(!made.used.load(Ordering::Relaxed));
     }
 
     #[test]
