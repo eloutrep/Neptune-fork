@@ -100,6 +100,14 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Cumulative pipeline-library activity for frame-log snapshots. Without a
+/// library, MADE counts create attempts; with one, completed creations.
+#[cfg(windows)]
+pub(crate) fn library_counts() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [library::MADE.load(Relaxed), library::LOADED.load(Relaxed)]
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);

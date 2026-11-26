@@ -192,3 +192,20 @@ seed and route. Compare pipeline waiting, time in Present, GPU idle time,
 phase duration, commit headroom and dropped draws, not just the final FPS.
 Runtime benefit is unmeasured. The tested RYUKI baseline reports NVIDIA host
 waves min=32/max=32, selecting its existing NVIDIA-compatible wave lowering.
+
+### Pipeline progress counters: state before correction
+
+The RYUKI frame log's pipeline-made / pipeline-loaded slots are literal zeros,
+although pipeline::library already maintains cumulative MADE / LOADED atomics.
+This prevented the slow-phase investigation from distinguishing pipeline work
+from a lack of compiler progress. Wire snapshots of those existing counters
+into the existing frame delta/mean machinery. This is observability only,
+not a new performance path or shader translation. No cache key/schema change.
+The library MADE counter includes create attempts when no pipeline library is
+available, and completed creations when one is available; interpret it with
+library availability and error logs. LOADED counts successful cache loads.
+
+Pipeline fields now retain two decimal places: a single event among the
+64 usual frames is visible rather than rounding back to zero. A regression
+covers that mean/formatting case. Counter reads remain unsynchronized telemetry;
+workers completing between reads may fall on adjacent frame boundaries.
