@@ -1991,7 +1991,7 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 /// sorted by address: idle by the shorter measure and held by nothing but
 /// their title texture.
 #[cfg(windows)]
-fn pressure_victims(video: Option<[u64; 4]>) -> Vec<usize> {
+fn pressure_victims(video: Option<[u64; 4]>, freed: u64) -> Vec<usize> {
     use std::sync::atomic::Ordering::Relaxed;
     let Some([budget, used, ..]) = video else {
         return Vec::new();
@@ -2000,6 +2000,8 @@ fn pressure_victims(video: Option<[u64; 4]>) -> Vec<usize> {
     if queue_evict() {
         need = need.max(queue_need(budget, used)).min(pressed_cap());
     }
+    // (Builder) What the slot pass let go first ([`slots_first`]) is not out of `used` yet.
+    let need = need.saturating_sub(freed);
     if need == 0 {
         return Vec::new();
     }
@@ -2117,7 +2119,10 @@ pub(crate) fn let_go_idle() {
     account(idle_ms);
     // Under pressure (`VICTORY_VRAM_EVICT`): the least recently used copies
     // that are idle by the shorter measure go, enough to get under it.
-    let pressed = pressure_victims(video);
+    // (Builder) `VICTORY_TEXTURE_EVICT_SLOTS_FIRST=1`: idle copies only slots hold go first,
+    // and the pressure pass covers only what is left of the need.
+    let slot_freed = if slots_first() { slot_evict(video, idle_ms, IDLE_FRAMES, 0) } else { 0 };
+    let pressed = pressure_victims(video, slot_freed);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2174,7 +2179,9 @@ pub(crate) fn let_go_idle() {
     drop(all);
     // What this pass let go is not out of `used` yet (it is retired behind the running
     // submissions): the slot pass is told, so the two do not both cover it.
-    slot_evict(video, idle_ms, IDLE_FRAMES, bytes);
+    if !slots_first() {
+        slot_evict(video, idle_ms, IDLE_FRAMES, bytes);
+    }
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2214,6 +2221,24 @@ fn slot_evict_settings() -> Option<(u64, u64)> {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1"))
             .then(|| (num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(80).clamp(50, 97), num("VICTORY_SLOT_EVICT_MB").unwrap_or(512) << 20))
+    })
+}
+
+/// (Builder) `VICTORY_TEXTURE_EVICT_SLOTS_FIRST=1` (with `VICTORY_TEXTURE_EVICT=1`): the slot
+/// pass ([`slot_evict`]) runs before the pressure pass ([`pressure_victims`]), which covers only
+/// what is left of the need. Run after the pressure pass, the slot pass found the need covered
+/// almost every sweep: 11-24 slot evictions a run against 16,000-18,000 pressure evictions, while
+/// 2.4-3.2 GB of idle copies that only slots hold stayed on the card (runs combined-07ec094,
+/// combined-4f97060-rt1800, -rtauto). Off by default.
+#[cfg(windows)]
+fn slots_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = queue_evict() && std::env::var("VICTORY_TEXTURE_EVICT_SLOTS_FIRST").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("idle texture copies only slots hold are let go first (VICTORY_TEXTURE_EVICT_SLOTS_FIRST)");
+        }
+        on
     })
 }
 
@@ -2287,10 +2312,10 @@ fn slot_need(budget: u64, used: u64, percent: u64, cap: u64) -> u64 {
 /// (`crate::host::retire`). A draw that reads a slot makes the copy again
 /// from title memory ([`hosted`]).
 #[cfg(windows)]
-fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, freed: u64) {
+fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, freed: u64) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     let Some([budget, used, ..]) = video else {
-        return;
+        return 0;
     };
     let settings = slot_evict_settings();
     let cap = settings.map_or(SLOT_EVICT_CAP, |(_, cap)| cap);
@@ -2299,7 +2324,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, freed: u64) {
         need = need.max(queue_need(budget, used).saturating_sub(freed).min(cap));
     }
     if need == 0 {
-        return;
+        return 0;
     }
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
@@ -2323,7 +2348,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, freed: u64) {
         }
     }
     if copies.is_empty() {
-        return;
+        return 0;
     }
     let slots = crate::descriptor::evictable_slots(&raws, crate::frame::current());
     copies.retain(|&(at, ..)| slots.contains_key(&at));
@@ -2382,6 +2407,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, freed: u64) {
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
+    bytes
 }
 
 /// For the memory line: the host copies the sweep never lets go
