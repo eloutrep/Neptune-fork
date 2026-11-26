@@ -1583,7 +1583,60 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    let most = if targets_room_auto() { auto_targets_most(most, targets, crate::host::now_ms()) } else { most };
     most.saturating_sub(targets)
+}
+
+/// (Builder) `VICTORY_CARD_ROOM_FOR_TARGETS_MB=auto`: the room kept for render targets follows
+/// what the targets are seen to need ([`auto_targets_most`]). The fixed 3,072 MB are the Series X
+/// title's 4K targets, but this title renders its main targets at 2,560x1,440 and its targets,
+/// depth and unordered textures came to ~1.6 GB (claude-be37372): ~1 GB of the card stayed kept
+/// for targets never made, against the texture queue's line, for the whole run (refusals with
+/// "761-1,023 MB kept for render targets not made yet"). Off by default.
+#[cfg(windows)]
+fn targets_room_auto() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_ok_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+        if on {
+            tracing::info!("room kept for render targets follows their peak (VICTORY_CARD_ROOM_FOR_TARGETS_MB=auto)");
+        }
+        on
+    })
+}
+
+/// The peak of the targets' bytes and when it last grew (ms), for [`auto_targets_most`].
+#[cfg(windows)]
+static TARGETS_PEAK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// With [`targets_room_auto`]: `most` (the default room) until the targets (`targets` bytes now)
+/// have not grown for [`TARGETS_SETTLED_MS`], then their peak plus [`TARGETS_MARGIN`] (never
+/// more than `most`). Growth past the peak starts the wait again with the default room.
+#[cfg(windows)]
+fn auto_targets_most(most: u64, targets: u64, now: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = TARGETS_PEAK[0].fetch_max(targets, Relaxed);
+    if targets > before {
+        // A new peak: the wait starts again from now.
+        TARGETS_PEAK[1].store(now.max(1), Relaxed);
+    }
+    auto_most_of(most, before.max(targets), TARGETS_PEAK[1].load(Relaxed), now)
+}
+
+/// How long the targets must stand still before the room shrinks to their peak, and the margin
+/// kept above it.
+const TARGETS_SETTLED_MS: u64 = 60_000;
+const TARGETS_MARGIN: u64 = 256 << 20;
+
+/// [`auto_targets_most`]'s rule, pure: the default `most` until `peak` has stood for
+/// [`TARGETS_SETTLED_MS`] since `since` (0: not yet seen), then `peak + margin`, at most `most`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn auto_most_of(most: u64, peak: u64, since: u64, now: u64) -> u64 {
+    if since == 0 || now.saturating_sub(since) < TARGETS_SETTLED_MS {
+        most
+    } else {
+        (peak + TARGETS_MARGIN).min(most)
+    }
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -3412,6 +3465,19 @@ mod tests {
 
     /// The queue's own test counts the room kept for targets and buffer copies: eviction for
     /// the queue starts where the queue is refused, not at a share of the card's use alone.
+    /// The room kept for targets stays the default until their peak has stood for a minute,
+    /// then shrinks to the peak plus the margin, never above the default.
+    #[test]
+    fn auto_target_room_follows_the_settled_peak() {
+        const MB: u64 = 1 << 20;
+        let most = 3072 * MB;
+        let peak = 1600 * MB;
+        assert_eq!(super::auto_most_of(most, peak, 0, 1_000_000), most, "no target seen yet");
+        assert_eq!(super::auto_most_of(most, peak, 100_000, 100_000 + 59_999), most, "still settling");
+        assert_eq!(super::auto_most_of(most, peak, 100_000, 100_000 + 60_000), 1856 * MB, "peak + 256 MB");
+        assert_eq!(super::auto_most_of(most, 3000 * MB, 1, 1_000_000), most, "never above the default");
+    }
+
     #[test]
     fn queue_eviction_need_counts_the_room_kept() {
         const MB: u64 = 1 << 20;
