@@ -21,8 +21,62 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::crash::{MAX_FRAMES, locate, unwind_into};
 
+/// (Builder) `VICTORY_HANG_STACKS=<seconds>`: when no frame has been presented for that long
+/// (after the first one), every thread's stack is printed, again every 6 s while the stall
+/// lasts (at most 3 times), then the watch waits for frames to come again. For the freezes
+/// that end in the title's watchdog crash (runs claude-be37372-evict85 and -evict78: 20.7 s
+/// without one log line, then a write to 0x0 from a title thread): the crash shows only the
+/// watchdog's own stack, not what the frame was stuck on. `presents` counts presented frames.
+/// Off by default; a release build has it too.
+pub fn dump_stacks_on_stall(presents: fn() -> u64) {
+    let Some(after) = std::env::var("VICTORY_HANG_STACKS").ok().and_then(|v| v.trim().parse::<f64>().ok()) else {
+        return;
+    };
+    let after = std::time::Duration::from_secs_f64(after.clamp(1.0, 600.0));
+    const AGAIN: std::time::Duration = std::time::Duration::from_secs(6);
+    const MOST: u32 = 3;
+    let spawned = std::thread::Builder::new().name("victory-hang-watch".into()).spawn(move || {
+        let mut seen = presents();
+        let mut since = std::time::Instant::now();
+        let mut dumped = 0u32;
+        let mut last_dump: Option<std::time::Instant> = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let now = presents();
+            if now != seen {
+                if dumped > 0 {
+                    eprintln!("VIctory: frames are presented again after {:.1} s (frame {now})", since.elapsed().as_secs_f64());
+                }
+                seen = now;
+                since = std::time::Instant::now();
+                dumped = 0;
+                last_dump = None;
+                continue;
+            }
+            let stalled = since.elapsed();
+            let due = match last_dump {
+                None => stalled >= after,
+                Some(at) => at.elapsed() >= AGAIN,
+            };
+            if seen > 0 && dumped < MOST && due {
+                dumped += 1;
+                last_dump = Some(std::time::Instant::now());
+                eprintln!(
+                    "VIctory: no frame presented for {:.1} s (last frame {seen}; VICTORY_HANG_STACKS), stacks {dumped} of {MOST}",
+                    stalled.as_secs_f64()
+                );
+                dump_stacks();
+            }
+        }
+    });
+    if spawned.is_err() {
+        eprintln!("VIctory: VICTORY_HANG_STACKS: the watch thread could not be started");
+    }
+}
+
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("VICTORY_STACKS") else {
         return;
@@ -220,5 +274,31 @@ mod tests {
         dump_stacks();
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    /// Manual check (`cargo test -p victory-loader -- --ignored --nocapture stall`): with no
+    /// frame after the first for over a second, every thread's stack is printed to stderr.
+    #[test]
+    #[ignore]
+    fn stall_prints_the_stacks() {
+        fn one() -> u64 {
+            1
+        }
+        // SAFETY: set before the watch thread starts; no other thread reads the environment.
+        unsafe { std::env::set_var("VICTORY_HANG_STACKS", "1") };
+        let busy = std::thread::Builder::new()
+            .name("busy-test-thread".into())
+            .spawn(|| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+            })
+            .unwrap();
+        super::dump_stacks_on_stall(one);
+        busy.join().unwrap();
     }
 }

@@ -117,6 +117,8 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // `VICTORY_HANG_STACKS=<seconds>`: every thread's stack when no frame comes for that long.
+    victory_loader::dump_stacks_on_stall(victory_gpu::frametime::presents);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
