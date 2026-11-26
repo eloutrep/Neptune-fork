@@ -156,9 +156,8 @@ pub(crate) fn cards() -> bool {
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_MB` (16) and `VICTORY_CARD_BUFFERS_MB` (512).
-/// Run 69's gameplay has ten title buffers of 16 MiB or more, 494 MB, and
-/// 1,650 MB of the card's budget free.
+/// `VICTORY_CARD_BUFFERS_MIN_MB` (1) and `VICTORY_CARD_BUFFERS_MB` (1024).
+/// `VICTORY_CARD_BUFFERS_MIN_KB`, when set, overrides the minimum in MiB.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
@@ -182,6 +181,188 @@ fn card_limits() -> (u64, u64) {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Live card copies smaller than 1 MiB. Windows have their own budget.
+static SMALL_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+const LARGE_CARD_BYTES: u64 = 1 << 20;
+
+/// Leave part of the existing buffer cap for large copies instead of letting
+/// small copies fill it first. Off by default; no increase in the total cap.
+fn large_card_reserve() -> u64 {
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        let most = card_limits().1;
+        let reserve = std::env::var("VICTORY_CARD_BUFFERS_LARGE_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1 << 20)
+            .min(most);
+        if reserve != 0 {
+            tracing::info!(
+                "card copies: reserving {} MiB of the {} MiB buffer cap for buffers >= 1 MiB; \
+                 smaller buffers fall back to CPU copies above {} MiB",
+                reserve >> 20,
+                most >> 20,
+                (most - reserve) >> 20
+            );
+        }
+        reserve
+    })
+}
+
+/// Claim small-copy quota first, then total quota. Return the occupied bytes
+/// and limit of the quota that refused the copy. No transient total overshoot.
+fn reserve_card_bytes(
+    size: u64,
+    most: u64,
+    reserve: u64,
+    total: &AtomicU64,
+    small: &AtomicU64,
+) -> Result<(), (u64, u64)> {
+    let claim = |counter: &AtomicU64, limit: u64| {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                held.checked_add(size).filter(|next| *next <= limit)
+            })
+            .map(|_| ())
+            .map_err(|held| (held, limit))
+    };
+    if size < LARGE_CARD_BYTES {
+        claim(small, most.saturating_sub(reserve))?;
+    }
+    if let Err(refusal) = claim(total, most) {
+        if size < LARGE_CARD_BYTES {
+            small.fetch_sub(size, Ordering::Relaxed);
+        }
+        return Err(refusal);
+    }
+    Ok(())
+}
+
+fn release_card_bytes(size: u64, total: &AtomicU64, small: &AtomicU64) {
+    total.fetch_sub(size, Ordering::Relaxed);
+    if size < LARGE_CARD_BYTES {
+        small.fetch_sub(size, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod card_quota_tests {
+    use super::{LARGE_CARD_BYTES, release_card_bytes, reserve_card_bytes};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn small_copies_leave_room_for_large_copies_within_the_total_cap() {
+        let total = AtomicU64::new(0);
+        let small = AtomicU64::new(0);
+        let half = LARGE_CARD_BYTES / 2;
+        let most = LARGE_CARD_BYTES * 2;
+        let reserve = LARGE_CARD_BYTES;
+        for _ in 0..2 {
+            assert_eq!(
+                reserve_card_bytes(half, most, reserve, &total, &small),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            reserve_card_bytes(half, most, reserve, &total, &small),
+            Err((reserve, reserve))
+        );
+        assert_eq!(
+            reserve_card_bytes(reserve, most, reserve, &total, &small),
+            Ok(())
+        );
+        assert_eq!(total.load(Ordering::Relaxed), most);
+        assert!(reserve_card_bytes(reserve, most, reserve, &total, &small).is_err());
+        release_card_bytes(reserve, &total, &small);
+        release_card_bytes(half, &total, &small);
+        assert_eq!(
+            reserve_card_bytes(half, most, reserve, &total, &small),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn large_copies_can_take_the_whole_cap_and_small_quota_rolls_back() {
+        let total = AtomicU64::new(0);
+        let small = AtomicU64::new(0);
+        let most = LARGE_CARD_BYTES * 2;
+        assert_eq!(
+            reserve_card_bytes(most, most, LARGE_CARD_BYTES, &total, &small),
+            Ok(())
+        );
+        assert_eq!(
+            reserve_card_bytes(1, most, LARGE_CARD_BYTES, &total, &small),
+            Err((most, most))
+        );
+        assert_eq!(small.load(Ordering::Relaxed), 0);
+        release_card_bytes(most, &total, &small);
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn default_quota_allows_small_copies_to_fill_the_cap() {
+        let total = AtomicU64::new(0);
+        let small = AtomicU64::new(0);
+        let size = LARGE_CARD_BYTES / 2;
+        for _ in 0..4 {
+            assert_eq!(
+                reserve_card_bytes(size, LARGE_CARD_BYTES * 2, 0, &total, &small),
+                Ok(())
+            );
+        }
+        assert!(reserve_card_bytes(size, LARGE_CARD_BYTES * 2, 0, &total, &small).is_err());
+        for _ in 0..4 {
+            release_card_bytes(size, &total, &small);
+        }
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+        assert_eq!(small.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn quota_handles_excessive_reservations_and_overflow() {
+        let total = AtomicU64::new(0);
+        let small = AtomicU64::new(0);
+        assert_eq!(
+            reserve_card_bytes(1, 10, u64::MAX, &total, &small),
+            Err((0, 0))
+        );
+        total.store(u64::MAX - 1, Ordering::Relaxed);
+        assert!(reserve_card_bytes(LARGE_CARD_BYTES, u64::MAX, 0, &total, &small).is_err());
+        assert_eq!(total.load(Ordering::Relaxed), u64::MAX - 1);
+    }
+
+    #[test]
+    fn concurrent_claims_do_not_exceed_either_quota() {
+        let total = AtomicU64::new(0);
+        let small = AtomicU64::new(0);
+        let most = LARGE_CARD_BYTES * 4;
+        let reserve = LARGE_CARD_BYTES * 2;
+        std::thread::scope(|scope| {
+            for size in [
+                LARGE_CARD_BYTES / 2,
+                LARGE_CARD_BYTES,
+                LARGE_CARD_BYTES / 2,
+                LARGE_CARD_BYTES,
+            ] {
+                let total = &total;
+                let small = &small;
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        if reserve_card_bytes(size, most, reserve, total, small).is_ok() {
+                            assert!(total.load(Ordering::Relaxed) <= most);
+                            assert!(small.load(Ordering::Relaxed) <= most - reserve);
+                            release_card_bytes(size, total, small);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+        assert_eq!(small.load(Ordering::Relaxed), 0);
+    }
+}
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -320,8 +501,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        let held = CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed) - size;
+    if let Err((held, limit)) =
+        reserve_card_bytes(size, most, large_card_reserve(), &CARD_BYTES[0], &SMALL_CARD_BYTES)
+    {
         // (Builder) Said as the budget refusal above is: this one was silent, and a buffer
         // turned down here is searched for shader writes on the CPU for as long as the title
         // keeps it (base2: ~135 MB a frame in copies of 1 MiB or more, no budget refusal
@@ -330,11 +512,13 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         let bytes = CARD_CAPPED[1].fetch_add(size, Ordering::Relaxed) + size;
         if n <= 64 || n.is_multiple_of(32) {
             tracing::info!(
-                "no card copy for a title buffer of {} KiB: the copies made hold {} MB of at most {} MB \
-                 (VICTORY_CARD_BUFFERS_MB); {} buffers turned down by that limit so far ({} MB), frame {}",
+                "no card copy for a title buffer of {} KiB: the applicable copy quota holds {} MB of at most {} MB \
+                 (total cap or small-buffer quota); total {} MB, small {} MB; {} buffers turned down by a copy quota so far ({} MB), frame {}",
                 size >> 10,
                 held >> 20,
-                most >> 20,
+                limit >> 20,
+                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                SMALL_CARD_BYTES.load(Ordering::Relaxed) >> 20,
                 n,
                 bytes >> 20,
                 crate::frame::current()
@@ -344,14 +528,14 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        release_card_bytes(size, &CARD_BYTES[0], &SMALL_CARD_BYTES);
         tracing::info!("no card copy for a title buffer of {} KiB: the card's buffer could not be made", size >> 10);
     }
     buffer
 }
 
-/// (Builder) Title buffers turned down for a card copy by [`card_limits`]' second number (the
-/// most bytes of copies), since the start, and their bytes.
+/// Title buffers turned down by the total cap or small-buffer quota,
+/// since the start, and their bytes.
 static CARD_CAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -2218,7 +2402,7 @@ impl Drop for Shadow {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                release_card_bytes(card.size, &CARD_BYTES[0], &SMALL_CARD_BYTES);
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
