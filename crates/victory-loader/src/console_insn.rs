@@ -56,6 +56,29 @@ fn readable(va: usize, bytes: usize) -> bool {
     found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.BaseAddress as usize + m.RegionSize >= va + bytes
 }
 
+/// (Reviewer) Whether `bytes` at `va` are committed, readable code: memory the CPU may execute.
+/// Instructions are replaced where they stand only there; an instruction handed to the
+/// emulation from data memory (the emulation's own tests use stack buffers) is emulated, not
+/// rewritten, and does not decide where [`NEAR`] goes.
+fn code_at(va: usize, bytes: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+        VirtualQuery,
+    };
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
+    ASKED.fetch_add(1, Relaxed);
+    let exec = PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    found
+        && m.State == MEM_COMMIT
+        && m.Protect & PAGE_GUARD == 0
+        && m.Protect & exec != 0
+        && m.Protect & PAGE_EXECUTE == 0
+        && m.BaseAddress as usize + m.RegionSize >= va + bytes
+}
+
 fn writable(va: usize, bytes: usize) -> bool {
     writable_to(va, va + bytes) == Some(va + bytes)
 }
@@ -108,7 +131,7 @@ fn patch_wait(rip: usize, len: usize, bytes: [u8; 3]) {
     if len != 3 || !*ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").is_none_or(|v| v != "0")) {
         return;
     }
-    if !readable(rip, 4) {
+    if !code_at(rip, 4) {
         return;
     }
     let mut old = 0u32;
@@ -229,7 +252,7 @@ fn patch_insertq(rip: usize, len: usize, dst: u8, src: u8, ilen: u8, idx: u8) {
         return;
     }
     // Room for the jump, and the eight bytes written in one cache line.
-    if !(5..=8).contains(&len) || rip % 64 > 56 || !readable(rip, 8) {
+    if !(5..=8).contains(&len) || rip % 64 > 56 || !code_at(rip, 8) {
         return;
     }
     let Ok(mut near) = NEAR.lock() else { return };
@@ -310,7 +333,7 @@ fn patch_clzero_loop(rip: usize, end_reg: u8) {
     // Not against rax or rsp (the code below pushes), and the first eight bytes in one
     // cache line: they are written with one store, so that a thread arriving there
     // meanwhile runs the old loop or the jump.
-    if r == 0 || r == 4 || rip % 64 > 56 || !readable(rip, 12) {
+    if r == 0 || r == 4 || rip % 64 > 56 || !code_at(rip, 12) {
         return;
     }
     let Ok(mut near) = NEAR.lock() else { return };
@@ -575,6 +598,40 @@ mod tests {
                 Exec(p)
             }
         }
+
+        /// (Reviewer) As [`Exec::new`], within a 32-bit jump's reach of [`NEAR`] if another
+        /// test in this process has made it already (NEAR is made once, near the first code
+        /// replaced; a page from anywhere may be out of reach, and the replacement then does
+        /// nothing).
+        fn near_jumps(code: &[u8]) -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            let mut near = NEAR.lock().unwrap_or_else(|e| e.into_inner());
+            if near.2 == 0 {
+                // Not made yet: made now, near this page, under the lock (no other test can
+                // make it elsewhere meanwhile).
+                let exec = Self::new(code);
+                make_near(&mut near, exec.0 as usize);
+                return exec;
+            }
+            if near.2 == usize::MAX {
+                return Self::new(code);
+            }
+            let base = near.0 & !0xFFFF;
+            for step in 1..=64usize {
+                for at in [base.wrapping_sub(step << 20), base.wrapping_add(step << 20)] {
+                    // SAFETY: a fresh allocation of our own where the address is free, filled
+                    // before it runs.
+                    unsafe {
+                        let p = VirtualAlloc(at as *const _, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as *mut u8;
+                        if !p.is_null() {
+                            std::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
+                            return Exec(p);
+                        }
+                    }
+                }
+            }
+            panic!("no free page within reach of NEAR");
+        }
     }
     impl Drop for Exec {
         fn drop(&mut self) {
@@ -658,7 +715,7 @@ mod tests {
         const INSERTQ: [u8; 6] = [0xF2, 0x0F, 0x78, 0xC1, 0x08, 0x10];
         let mut code = INSERTQ.to_vec();
         code.push(0xC3); // ret
-        let exec = Exec::new(&code);
+        let exec = Exec::near_jumps(&code);
         let rip = exec.0 as usize; // a fresh allocation: 64-byte aligned
         assert_eq!(decode::decode(&code), Some((ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 8, idx: 16 }, 6)));
         assert!(!replaced_meanwhile(rip), "not replaced yet");
@@ -683,5 +740,22 @@ mod tests {
             unsafe { std::arch::asm!("call {f}", f = in(reg) rip, inout("xmm0") a, in("xmm1") b) };
             assert_eq!(halves(a), (decode::insertq(d, s, 8, 16), 0), "insertq on {d:#x}, {s:#x}");
         }
+    }
+
+    /// (Reviewer) An insertq handed to the emulation from data memory (as crash.rs's tests do,
+    /// from a stack buffer) is emulated, not rewritten: the stack is not made executable and
+    /// written, and NEAR is not placed near it (which made the test above fail one run in
+    /// three when the tests ran in parallel: its code page was out of a 32-bit jump's reach).
+    #[test]
+    fn only_executable_code_is_replaced() {
+        let mut data = [0xF2u8, 0x0F, 0x78, 0xC1, 0x08, 0x10, 0xC3, 0xCC];
+        let at = data.as_mut_ptr() as usize;
+        assert!(!code_at(at, 8), "a stack buffer is not code");
+        if at % 64 <= 56 {
+            patch_insertq(at, 6, 0, 1, 8, 16);
+        }
+        assert_eq!(data[0], 0xF2, "data memory is left as it was");
+        let exec = Exec::new(&[0x90; 16]);
+        assert!(code_at(exec.0 as usize, 8), "an executable allocation is code");
     }
 }
