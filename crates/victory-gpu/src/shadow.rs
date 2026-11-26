@@ -5652,10 +5652,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // (Neptune, review of 4b1eef0) Where a root ask's tail must reach: the end of its root
     // window ([`root_window`]), past its cell while the title's memory stays committed. A
     // root view has no size; held to its cell it read past its window into freed memory
-    // (RYUKI's DRED device removal). Asked only for tails of root asks.
-    let root_end = || {
+    // (RYUKI's DRED device removal). Found once, for tails of root asks only, and before
+    // any lock of `LOOSE` is taken (review of 967f053): `root_window` may ask Windows
+    // (`VirtualQuery`), which can take milliseconds; under the lock every recording
+    // thread would wait on it.
+    let root_end = if unsized_ask && tails() {
         let (cell, reach) = root_window(address, end);
         cell + reach
+    } else {
+        0
     };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
@@ -5684,7 +5689,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let key = if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            longest_tail_reaching(there, address, end, root_end())
+            longest_tail_reaching(there, address, end, root_end)
         } else if any && fine() && !unsized_ask {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             Some(holder(there, address, end).unwrap_or(named))
@@ -5699,8 +5704,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| -> (u64, u64) {
         if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            let reach = root_end();
-            longest_tail_reaching(there, address, end, reach).unwrap_or_else(|| tail_reaching(address, end, reach))
+            longest_tail_reaching(there, address, end, root_end).unwrap_or_else(|| tail_reaching(address, end, root_end))
         } else if any && fine() && !unsized_ask {
             // The windows that begin in the ask's cell at or below the ask (one
             // that begins in a cell below and reaches this far is passed over:
