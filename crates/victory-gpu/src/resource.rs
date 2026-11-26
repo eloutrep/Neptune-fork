@@ -2064,6 +2064,11 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    // (Builder) The table's lock is let go first: `slot_evict` takes it again, and on this
+    // thread that never succeeded (run claude-b5eb083-hang: the present thread stood in
+    // `Mutex::lock_contended` under here for 20 s until the title's watchdog ended the run, the
+    // freeze of runs evict85 and evict78; the slot pass had never run before).
+    drop(all);
     // What this pass let go is not out of `used` yet (it is retired behind the running
     // submissions): the slot pass is told, so the two do not both cover it.
     slot_evict(video, idle_ms, IDLE_FRAMES, bytes);
@@ -2221,10 +2226,22 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, freed: u64) {
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
     for at in oldest_covering(copies, need) {
-        // SAFETY: as above.
-        let r = unsafe { &*(at as *const Resource) };
+        // (Builder) The table's lock is not held here (it was the first loop's temporary), and a
+        // texture leaves the table before it is freed, under that lock: each one is looked up
+        // again under the lock before it is touched, and the lock is held while it is, as in the
+        // first loop. The slots are reset by address alone, without it.
+        if !textures().contains(&at) {
+            continue;
+        }
         let reset = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
+        let alive = textures();
+        if !alive.contains(&at) {
+            // Freed meanwhile: its slots wait for a texture that is gone, as any freed one's.
+            continue;
+        }
+        // SAFETY: in the table, under its lock (held until the copy is taken).
+        let r = unsafe { &*(at as *const Resource) };
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -2238,9 +2255,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, freed: u64) {
                 None
             }
         };
+        if gone.is_some() {
+            r.host.gone.store(true, Relaxed);
+        }
+        drop(alive);
         match gone {
             Some((host, _)) => {
-                r.host.gone.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
