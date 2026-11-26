@@ -54,8 +54,8 @@ for a state prelude" (0x8007000E). Windows caps one page file at three times the
 RAM.
 
 ```powershell
-git clone https://github.com/YukiRyuu/VIctory-7900XT
-cd VIctory-7900XT
+git clone https://github.com/YukiRyuu/RYUKI-7900XT
+cd RYUKI-7900XT
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --profile diag -p victory --features diagnostics
 $env:VICTORY_HOST_WAVE = '64'; $env:VICTORY_VIEW_LIMIT = '2097151'
