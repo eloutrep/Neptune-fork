@@ -436,6 +436,38 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Optional wall time inside preparation, excluding measured settles: asking
+/// write watch / merging, deferred work / refreshes, snapshots, card planning.
+/// Kept separate from PREPARING, whose copy/texture times overlap these phases.
+static PREP_PHASE_US: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn preparation_timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PREP_TIMING").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("CPU preparation phase timing enabled (VICTORY_PREP_TIMING=1)");
+        }
+        on
+    })
+}
+
+/// One timestamp per phase only when enabled; no GPU synchronization is added.
+fn preparation_phase(
+    since: &mut Option<std::time::Instant>,
+    phase: usize,
+    settled: std::time::Duration,
+) {
+    if let Some(since) = since {
+        let now = std::time::Instant::now();
+        let elapsed = (now - *since).saturating_sub(settled);
+        PREP_PHASE_US[phase].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        *since = now;
+    }
+}
+
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -5983,6 +6015,7 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        let mut phase = preparation_timing().then_some(started);
         #[cfg(feature = "diagnostics")]
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
@@ -6028,6 +6061,7 @@ impl Host {
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
+        preparation_phase(&mut phase, 0, settled);
         for list in runs {
             list.run_deferred(&mut batch);
             firsts.push(lists.len());
@@ -6038,6 +6072,7 @@ impl Host {
         }
         batch.flush();
         crate::watch::ask_once_end();
+        preparation_phase(&mut phase, 1, std::time::Duration::ZERO);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -6048,6 +6083,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        preparation_phase(&mut phase, 2, std::time::Duration::ZERO);
+        let before_card_settle = settled;
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -6061,6 +6098,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        preparation_phase(&mut phase, 3, settled.saturating_sub(before_card_settle));
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
@@ -8146,6 +8184,9 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        let prep_phases = preparation_timing().then(|| {
+            [0, 1, 2, 3].map(|i| PREP_PHASE_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames)
+        });
         // Process CPU share of the whole machine, GPU busy share of the frame,
         // and the process's working set.
         self.cpu_pct = {
@@ -8363,6 +8404,13 @@ impl Meter {
         });
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            if let Some([watch, deferred, snapshots, card]) = prep_phases {
+                tracing::info!(
+                    "CPU preparation phases per frame: watch/merge {watch:.1} ms, deferred/refresh {deferred:.1} ms, \
+                     snapshots {snapshots:.1} ms, card planning {card:.1} ms (wall times, measured settles excluded; \
+                     copy/texture counters overlap these phases)"
+                );
+            }
             crate::ramline::log();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); \

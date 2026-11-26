@@ -51,6 +51,7 @@ before the task starts.
 | Task | State | Evidence | Action |
 |---|---|---|---|
 | 0.1 per-frame metrics | partial | overlay (`overlay.rs`), `-Stats` log, `VICTORY_FRAMETIME_DUMP` (`frametime.rs`), `VICTORY_GPU_TIMING` | add GPU wait / prepare / copy-back split per frame, without syncs |
+| 0.prep CPU preparation phases | partial | release logs show total preparation, copies and textures; snapshot/watch/card planning time is not separately visible without diagnostics | add opt-in phase timing in release, preserving relay and queue behavior; no speed-up claim |
 | 0.2–0.5 harness, CLI, repro metadata, compare | absent | no scene/shot marks or report compare | implement |
 | 1.1–1.4 overlap, ring, deferred copy-back | implemented-unverified | `VICTORY_LATE_WAIT` stages 1–3, on by default through the relay (`VICTORY_RELAY=2` in the launcher), flights settled in `Host::settle`; `host.rs:4` comment still says "every submission is waited for" | verify with the baseline; measure the settle points |
 | 1.5 cross-queue wait counter | absent | — | implement with Stage 0 counters |
@@ -138,3 +139,22 @@ Compare CPU preparation, snapshot/compare bytes by size class, large-buffer
 refusals, frame time, latency, dropped draws and textures. More small-buffer
 CPU traffic or unused reserved capacity can erase any gain. No speed-up or
 visual parity is claimed until the game runs have been reviewed.
+
+## Release preparation attribution (Codex)
+
+`VICTORY_PREP_TIMING=1` adds one optional log line alongside the normal frame
+summary. It measures wall time on the submitting thread for write-watch and
+merge work, deferred steps and refreshes, CPU snapshots, and card planning.
+Measured settle time is excluded, as it is from the existing preparation total.
+The copy/texture counters describe work inside these phases and must not be
+added to them. Interval boundaries can split a submission across counter reads. Counters are
+reset for each normal frame-summary interval (roughly one second). The phase
+line is emitted about every five seconds and reports only the latest summary
+interval, matching the nearby preparation total; it is not a five-second aggregate.
+
+The switch defaults off. It adds timestamps and counter updates only when on,
+and preserves the normal release build, relay, GPU queues and synchronization.
+This is attribution for the remaining preparation cost, not a speed-up claim.
+Request a run with `VICTORY_PREP_TIMING=1` and the other performance switches at
+their control values before choosing another preparation optimization. Keep
+`VICTORY_GPU_TIMING` unset because that diagnostic changes overlap behavior.
