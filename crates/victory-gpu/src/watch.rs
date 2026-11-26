@@ -2591,6 +2591,11 @@ pub fn title_memory_remapping() -> Remapping {
 /// away or makes, even for a moment (the rest of a view unmapped and mapped
 /// again), must be in `ranges`.
 pub fn title_memory_remapping_in(ranges: &[(usize, usize)]) -> Remapping {
+    // (Neptune, review of 7cf01aa) For the title's own threads ([`came_back`]), as
+    // [`title_memory_remapping`] does: without it a title thread that touches the rest of
+    // a view while it is mapped again faults instead of waiting (xmem test
+    // a_title_thread_goes_on_using_the_rest_of_a_view crashed on every run).
+    install();
     let asked = std::time::Instant::now();
     let changing = if fine::on() {
         Changing::Fine(fine::write(ranges))

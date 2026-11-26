@@ -5631,8 +5631,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let (cell, _) = window_of(address, end, WINDOW);
     let named = if unsized_ask && !tails() {
         root_window(address, end)
+    } else if unsized_ask {
+        // (Neptune, review of 7cf01aa) A tail ends no earlier than the root window would:
+        // a root view has no size, and held to its cell it read past its window into freed
+        // memory (RYUKI's DRED device removal, `root_window`).
+        let (start, len) = window_of(address, end, WINDOW);
+        let (cell, reach) = root_window(address, end);
+        (start, (start + len).max(cell + reach) - start)
     } else {
-        window_of(address, end, if unsized_ask { WINDOW } else { window() })
+        window_of(address, end, window())
     };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
