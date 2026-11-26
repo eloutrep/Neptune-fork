@@ -1210,6 +1210,9 @@ struct Hosted {
     /// that (0: never).
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// (Builder) The same for a copy let go under pressure ([`pressure_victims`]).
+    pressure_evicted: std::sync::atomic::AtomicU64,
+    pressure_returned: std::sync::atomic::AtomicU64,
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1448,6 +1451,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             SLOT_EVICT[4].fetch_add(u64::from(!crate::host::long_ago(evicted, FAST_BACK_MS, 0)), Relaxed);
             SLOT_EVICT[5].fetch_add(now.wrapping_sub(evicted) & 0xffff_ffff, Relaxed);
             r.host.slot_returned.store(now.max(1), Relaxed);
+        }
+        // (Builder) A copy let go under pressure, made again: how soon (a bad victim is back
+        // within FAST_BACK_MS: pop-in), and protected from pressure for PROTECT_MS.
+        let pressed = r.host.pressure_evicted.swap(0, Relaxed);
+        if pressed != 0 {
+            let now = crate::host::moment();
+            EVICTED[2].fetch_add(1, Relaxed);
+            EVICTED[3].fetch_add(u64::from(!crate::host::long_ago(pressed, FAST_BACK_MS, 0)), Relaxed);
+            r.host.pressure_returned.store(now.max(1), Relaxed);
         }
     }
     r.host.used.store(crate::host::moment(), Relaxed);
@@ -1839,8 +1851,39 @@ const PRESSED_FRAMES: u64 = 2;
 /// Copies let go under pressure: how many and their bytes, for the memory
 /// line.
 #[cfg(windows)]
-pub(crate) static EVICTED: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// (Builder) Then: of them, made again since, and of those, made again within
+/// [`FAST_BACK_MS`] (bad victims: what the eye sees as pop-in).
+pub(crate) static EVICTED: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// (Builder) With [`queue_evict`]: how long a copy must have been idle to be let go under
+/// pressure (`VICTORY_TEXTURE_EVICT_IDLE_MS`, 5,000; the percent switches' floor is 1,000) and
+/// in frames, and the most bytes a sweep lets go that way (`VICTORY_TEXTURE_EVICT_MB`, 256).
+/// The 1 s floor let ~20,000 copies a run go (runs claude-e559b7e-texevict*, the user saw
+/// pop-in) while the refusals stayed where they were: copies the title still drew were taken
+/// and made again.
+#[cfg(windows)]
+fn pressed_floor() -> (u64, u64) {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if !queue_evict() {
+        return (PRESSED_MS, PRESSED_FRAMES);
+    }
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_EVICT_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(5_000).max(PRESSED_MS)
+    });
+    (ms, 8)
+}
+
+/// See [`pressed_floor`].
+#[cfg(windows)]
+fn pressed_cap() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if !queue_evict() {
+        return u64::MAX;
+    }
+    *MB.get_or_init(|| std::env::var("VICTORY_TEXTURE_EVICT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).max(16))
+        << 20
+}
 
 /// Host texture bytes by kind, as of the last sweep, for the memory line:
 /// textures the title fills (not placed, placed), render targets, depth,
@@ -1902,11 +1945,12 @@ fn pressure_victims(video: Option<[u64; 4]>) -> Vec<usize> {
     };
     let mut need = evict_percent().map_or(0, |percent| excess(budget, used, percent));
     if queue_evict() {
-        need = need.max(queue_need(budget, used));
+        need = need.max(queue_need(budget, used)).min(pressed_cap());
     }
     if need == 0 {
         return Vec::new();
     }
+    let (floor_ms, floor_frames) = pressed_floor();
     let mut copies = Vec::new();
     for &at in textures().iter() {
         // SAFETY: a texture leaves the table before it is freed, under the
@@ -1915,10 +1959,15 @@ fn pressure_victims(video: Option<[u64; 4]>) -> Vec<usize> {
         if !fills(&r.desc) {
             continue;
         }
+        // (Builder) Back from pressure lately: not a victim again for a while (with queue_evict).
+        let back = r.host.pressure_returned.load(Relaxed);
+        if queue_evict() && back != 0 && !crate::host::long_ago(back, PROTECT_MS, 0) {
+            continue;
+        }
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((host, _)) = made.as_ref() {
             let stamp = r.host.used.load(Relaxed);
-            if crate::host::long_ago(stamp, PRESSED_MS, PRESSED_FRAMES)
+            if crate::host::long_ago(stamp, floor_ms, floor_frames)
                 && std::sync::Arc::strong_count(host) == 1
                 && crate::host::references(&host.texture) == 1
             {
@@ -2031,7 +2080,7 @@ pub(crate) fn let_go_idle() {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 let (ms, frames) = if pressed.binary_search(&at).is_ok() {
-                    (PRESSED_MS, PRESSED_FRAMES)
+                    pressed_floor()
                 } else {
                     (idle_ms, IDLE_FRAMES)
                 };
@@ -2055,6 +2104,7 @@ pub(crate) fn let_go_idle() {
             if pressed.binary_search(&at).is_ok() {
                 EVICTED[0].fetch_add(1, Relaxed);
                 EVICTED[1].fetch_add(host.bytes, Relaxed);
+                r.host.pressure_evicted.store(crate::host::moment().max(1), Relaxed);
             }
             went += 1;
             bytes += host.bytes;
@@ -2764,6 +2814,8 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            pressure_evicted: std::sync::atomic::AtomicU64::new(0),
+            pressure_returned: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
