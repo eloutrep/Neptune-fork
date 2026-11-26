@@ -55,6 +55,7 @@ before the task starts.
 | 1.1–1.4 overlap, ring, deferred copy-back | implemented-unverified | `VICTORY_LATE_WAIT` stages 1–3, on by default through the relay (`VICTORY_RELAY=2` in the launcher), flights settled in `Host::settle`; `host.rs:4` comment still says "every submission is waited for" | verify with the baseline; measure the settle points |
 | 1.5 cross-queue wait counter | absent | — | implement with Stage 0 counters |
 | 2.1–2.3 residency, budget eviction | partial | `VICTORY_VRAM_IDLE_MS`, `VICTORY_LEVELS_ON_DEMAND`, sweep (`VICTORY_SWEEP`) | verify against 12 GB; check budget source |
+| 2.buffer card-copy selection | partial | shadow.rs allocates first come under a 1024 MiB cap; recorded runs refuse large buffers and compare about 127 MB/frame in >=1 MiB CPU copies | add an opt-in large-buffer reservation within the existing total cap; frame-rate benefit unmeasured |
 | 2.4–2.5 write watch, dirty ranges | implemented-unverified | write watch in use (README), `VICTORY_ASK_*`, `VICTORY_UNDER_WRITES_*` | verify fallback |
 | 2.8 detile changed pages only | absent | `texture.rs:13` shortcut "a change detiles the whole texture" | candidate |
 | 2.9 single copy on CPU-visible local memory | blocked | ReBAR off; probe exists (`host.rs` `GPUUploadHeapSupported`) | verify "switch off" |
@@ -115,3 +116,25 @@ show shader time on the GPU matters (GPU busy is ~35 % upstream: the CPU is the 
 | Texture detile | `victory-gpu/src/texture.rs` `Staging::detile` → `victory-formats` `Layout::walk` (render thread) | yes: raw upload + compute swizzle (HLSL via `D3DCompile`, as `ambient.rs`) | `textures_ms` ≥ ~10 % of `ms_per_frame` in the last-half summary |
 | BCPack decode | `victory-hle/src/modules/dstorage.rs` → `victory-formats/src/bcpack.rs` (worker pool) | yes in principle (16 interleaved lanes by design); large | `bcpack_workers` near the worker count, or `staging_waits`/`waiting` high in the "dstorage: last 5 s" lines while frames dip |
 | zlib inflate | `dstorage.rs` `inflate` (worker pool, zlib-rs) | no (serial format) | — (stays on the CPU) |
+
+## Large-buffer reservation experiment (Codex, unmeasured)
+
+`VICTORY_CARD_BUFFERS_LARGE_RESERVE_MB=256` leaves part of the existing
+`VICTORY_CARD_BUFFERS_MB` cap available for buffers of at least 1 MiB.
+With the baseline 1024 MiB cap, smaller card copies may collectively hold
+768 MiB; all copies together still hold at most 1024 MiB. Large copies may
+use the whole cap. The default reserve is 0, retaining first-come selection.
+A reserve above the total cap is clamped to that cap. Windows, buffer minimum,
+GPU budget thresholds and texture budgets are unchanged.
+
+The recorded runs exhaust the cap while about 127 MB/frame of large buffers
+remain on the CPU snapshot/compare path. This experiment changes selection,
+not the copy/merge algorithm. Small copies refused by the reserve retain the
+existing CPU fallback. Failed GPU allocations and buffer destruction return
+both quotas. The refusal log reports total and small-copy occupancy.
+
+Reviewer A/B: reserve 0 versus 256, same executable, cache seed and scene.
+Compare CPU preparation, snapshot/compare bytes by size class, large-buffer
+refusals, frame time, latency, dropped draws and textures. More small-buffer
+CPU traffic or unused reserved capacity can erase any gain. No speed-up or
+visual parity is claimed until the game runs have been reviewed.
