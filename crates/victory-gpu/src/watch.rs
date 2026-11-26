@@ -2118,6 +2118,13 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // (Neptune port) Timed for the frametime dump's copy-back split.
+    let timed = crate::frametime::part_start();
+    writing_untimed(at, len);
+    crate::frametime::part_end(crate::frametime::Part::Guards, timed, len);
+}
+
+fn writing_untimed(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {

@@ -8707,7 +8707,11 @@ fn zero(to: *mut u8, n: usize) {
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
-    read(src, dst.as_mut_ptr(), dst.len())
+    // (Neptune port) Timed for the frametime dump's copy-back split.
+    let timed = crate::frametime::part_start();
+    let ok = read(src, dst.as_mut_ptr(), dst.len());
+    crate::frametime::part_end(crate::frametime::Part::TitleRead, timed, dst.len());
+    ok
 }
 
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
@@ -8795,6 +8799,13 @@ fn direct_writes() -> bool {
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+    // (Neptune port) Timed for the frametime dump's copy-back split.
+    let timed = crate::frametime::part_start();
+    write_mapped_untimed(dst, src, len);
+    crate::frametime::part_end(crate::frametime::Part::TitleWrite, timed, len);
+}
+
+fn write_mapped_untimed(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let direct = direct_writes();
@@ -8987,6 +8998,12 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// (Neptune port) The swap chain's flags ([`swap_flags`]), the same at every resize.
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    /// (Neptune port) Whether presents may tear ([`tearing`]); off for good once refused.
+    tearing: bool,
+    /// (Neptune port) The frame-latency waitable object ([`frame_latency`]), closed on drop.
+    waitable: Option<Waitable>,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9028,6 +9045,7 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        crate::frametime::tick();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -9037,6 +9055,8 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        // (Neptune port) Kept out of the blocks below for the frametime row.
+        let (card_passes, card_compares, texture_refresh_ms);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -9075,6 +9095,7 @@ impl Meter {
         split_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            (card_passes, card_compares) = (passes, compares);
             if passes + compares > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
@@ -9086,6 +9107,7 @@ impl Meter {
         {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+            texture_refresh_ms = all;
             if all >= 1.0 {
                 tracing::info!(
                     "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
@@ -9130,6 +9152,45 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        // (Neptune port) `VICTORY_FRAMETIME_DUMP`: one row per summary interval, with the
+        // figures above and the worst/mean frame measured at each present.
+        let (frame_ms_max, frame_ms_avg, _timed) = crate::frametime::take_interval();
+        crate::frametime::record(&crate::frametime::Row {
+            frame: crate::frame::current(),
+            frames,
+            fps,
+            ms,
+            frame_ms_max,
+            frame_ms_avg,
+            cpu_prepare_ms: cpu,
+            gpu_ms: gpu,
+            copies_ms: copy_ms,
+            copies_mb: copy_mb,
+            textures_ms: texture_ms,
+            textures_mb: texture_mb,
+            copyback_ms: back_ms,
+            copyback_mb: back_mb,
+            draws,
+            dropped,
+            making: crate::pipeline::making() as f64,
+            indirect,
+            heap_passes: picked,
+            heap_ms: picked_ms,
+            texture_refresh_ms,
+            card_passes,
+            card_compares,
+            card_sent_mb: card[0] as f64 / frames / 1e6,
+            card_ranges: card[1] as f64 / frames,
+            card_pieces: card[2] as f64 / frames,
+            card_fetched: card[3] as f64 / frames,
+            card_fetched_mb: card[4] as f64 / frames / 1e6,
+            card_waits: card[5] as f64 / frames,
+            card_wait_ms: card[6] as f64 / frames / 1e3,
+            twins_into_depth: twin_to_depth,
+            twins_into_colour: twin_to_colour,
+            depth_planes: planes,
+            ..Default::default()
+        });
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             tracing::info!(
@@ -9397,7 +9458,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, p.flags)
             };
             match resized {
                 Ok(()) => {
@@ -9614,7 +9675,21 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             // (Fox port A) `VICTORY_PRESENT_SKIP`: 0 as before, 1 never, N every Nth without waiting.
-            let _ = crate::shell::present_maybe(DXGI_PRESENT_DO_NOT_WAIT.0, |flags| p.swap_chain.Present(0, DXGI_PRESENT(flags)));
+            // (Neptune port) Our present (tearing, waitable) when every frame is shown.
+            let before = crate::frametime::before_present();
+            let shown = crate::shell::present_maybe(DXGI_PRESENT_DO_NOT_WAIT.0, |flags| {
+                if flags == 0 {
+                    present(p);
+                } else {
+                    // SAFETY: our swap chain; its back buffer was transitioned to PRESENT.
+                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(flags));
+                }
+            });
+            if shown.is_some() {
+                crate::frametime::count_present();
+                crate::frametime::presented(&p.swap_chain, before);
+                wait_for_room(p.waitable.as_ref());
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9655,14 +9730,48 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: swap_flags(&factory).0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            let waitable = frame_latency().and_then(|most| {
+                // SAFETY: the swap chain was made with the waitable flag; the
+                // handle is ours to close (`Waitable`'s drop), also when the
+                // latency cannot be set.
+                let handle = Waitable(swap_chain.GetFrameLatencyWaitableObject());
+                if handle.0.is_invalid() {
+                    tracing::warn!("no frame-latency waitable object: presents are not waited for");
+                    return None;
+                }
+                match swap_chain.SetMaximumFrameLatency(most) {
+                    Ok(()) => Some(handle),
+                    Err(e) => {
+                        tracing::warn!(error = %e, most, "frame latency not set: presents are not waited for");
+                        None
+                    }
+                }
+            });
+            if tearing(&factory) {
+                // Tearing presents are refused in exclusive fullscreen
+                // (DXGI_ERROR_INVALID_CALL): DXGI's own Alt+Enter switch to it
+                // is turned off for this window, which stays a window.
+                if let Err(e) = factory.MakeWindowAssociation(hwnd, windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER) {
+                    tracing::warn!(error = %e, "DXGI's Alt+Enter not turned off");
+                }
+            }
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                tearing = tearing(&factory),
+                frame_latency = ?frame_latency(),
+                waitable = waitable.is_some(),
+                "presenting to a window"
+            );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -9676,9 +9785,140 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                flags: swap_flags(&factory),
+                tearing: tearing(&factory),
+                waitable,
             })
         }
     }
+}
+
+// ---- (Neptune port) Presentation latency (NVIDIA target, works on any flip-model driver) ----
+//
+// `VICTORY_TEARING` (default on where the driver supports it): presents may
+// tear instead of waiting for the display's next refresh, in a window as
+// well (independent flip). A frame then reaches the screen up to one refresh
+// earlier. `=0`: as before.
+//
+// `VICTORY_FRAME_LATENCY=1|2|3` (default 2): the swap chain is made
+// waitable and holds at most that many frames queued; the present returns
+// once the queue has room, so the next frame samples its input later
+// instead of rendering into a full queue. `=0`: not waitable, as before.
+
+/// Whether presents may tear (switch on and the driver supports it).
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_TEARING").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let Ok(f5) = factory.cast::<windows::Win32::Graphics::Dxgi::IDXGIFactory5>() else {
+            return false;
+        };
+        let mut allowed = windows::core::BOOL(0);
+        // SAFETY: a BOOL-sized out value for this feature.
+        let asked = unsafe {
+            f5.CheckFeatureSupport(
+                windows::Win32::Graphics::Dxgi::DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&raw mut allowed).cast(),
+                size_of_val(&allowed) as u32,
+            )
+        };
+        let on = asked.is_ok() && allowed.as_bool();
+        tracing::info!(on, "presents may tear (VICTORY_TEARING)");
+        on
+    })
+}
+
+/// The most frames the swap chain may queue; `None`: not waitable.
+fn frame_latency() -> Option<u32> {
+    static MOST: OnceLock<Option<u32>> = OnceLock::new();
+    *MOST.get_or_init(|| match std::env::var("VICTORY_FRAME_LATENCY").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n.min(3)),
+        None => Some(2),
+    })
+}
+
+/// The swap chain's flags: the same at creation and at every resize.
+fn swap_flags(factory: &IDXGIFactory2) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = 0;
+    if tearing(factory) {
+        flags |= windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+    }
+    if frame_latency().is_some() {
+        flags |= windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(flags)
+}
+
+/// The swap chain's frame-latency waitable object, closed with the presenter
+/// (`GetFrameLatencyWaitableObject` hands its caller a handle to close).
+struct Waitable(windows::Win32::Foundation::HANDLE);
+
+impl Drop for Waitable {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, closed once.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Presents `p`'s back buffer. With tearing: not while the swap chain is in
+/// exclusive fullscreen (which refuses it); and a present refused with
+/// DXGI_ERROR_INVALID_CALL is sent again without it, and tearing stops for
+/// this presenter. Other failures are logged (the first few).
+fn present(p: &mut Presenter) {
+    let fullscreen = || {
+        let mut on = windows::core::BOOL(0);
+        // SAFETY: a plain query of our swap chain; the output is not asked for.
+        unsafe { p.swap_chain.GetFullscreenState(Some(&mut on), None) }.is_ok() && on.as_bool()
+    };
+    let tear = p.tearing && !fullscreen();
+    let how = if tear { windows::Win32::Graphics::Dxgi::DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+    // SAFETY: our swap chain; its back buffer was transitioned to PRESENT.
+    let mut sent = unsafe { p.swap_chain.Present(0, how) };
+    if tear && sent == windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL {
+        tracing::warn!("a tearing present was refused: tearing stops for this swap chain");
+        p.tearing = false;
+        // SAFETY: as above.
+        sent = unsafe { p.swap_chain.Present(0, DXGI_PRESENT(0)) };
+    }
+    if sent.is_err() {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(error = %windows::core::Error::from(sent), tearing = tear, "present failed");
+        }
+    }
+}
+
+/// After a present: waits until the swap chain has room for the next frame
+/// (one wait per present, as the waitable object counts them), at most
+/// 100 ms so a lost frame cannot hang the title.
+fn wait_for_room(waitable: Option<&Waitable>) {
+    let Some(handle) = waitable else {
+        return;
+    };
+    // SAFETY: the swap chain's own waitable object, alive with it.
+    let waited = unsafe { windows::Win32::System::Threading::WaitForSingleObject(handle.0, 100) };
+    if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(?waited, "the swap chain had no room after 100 ms");
+        }
+    }
+}
+
+/// (Neptune port) The host device's adapter name and dedicated video memory, when DXGI
+/// named it (the frametime dump's hardware line).
+pub(crate) fn adapter_summary() -> Option<(String, u64)> {
+    let host = host()?;
+    let adapter = host.adapter.as_ref()?;
+    // SAFETY: a plain DXGI adapter query on an adapter the device named.
+    let desc = unsafe { adapter.cast::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>().ok()?.GetDesc1().ok()? };
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64))
 }
 
 /// A visible top-level window of this process: the one the title made, if

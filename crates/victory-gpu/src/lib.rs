@@ -35,6 +35,8 @@ mod draw;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+// (Neptune port) VICTORY_FRAMETIME_DUMP: frame time, copy-back split and latency columns.
+pub mod frametime;
 pub mod chunks; // (fox port A) F21 arena chunk meter (VICTORY_CHUNK_METER)
 #[cfg(windows)] pub mod framelog; // (fox port A) frame log, VICTORY_FRAME_LOG
 pub mod hangwatch; // (fox port A) VICTORY_HANG_WATCH_S

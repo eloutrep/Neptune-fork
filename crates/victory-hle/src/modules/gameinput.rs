@@ -1030,6 +1030,8 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    // (Neptune port) The frametime dump's input age (`victory_gpu::frametime`).
+    victory_gpu::frametime::input_read();
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
