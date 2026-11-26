@@ -5399,10 +5399,18 @@ const TAIL_STEP: u64 = 256 << 10;
 
 /// The window (start, bytes) a tail ask at `address` makes: from the ask's
 /// step ([`TAIL_STEP`]) to the end of its 4 MiB cell.
+#[cfg_attr(not(test), allow(dead_code))]
 fn tail_of(address: u64, end: u64) -> (u64, u64) {
     let (cell, len) = window_of(address, end, WINDOW);
+    tail_reaching(address, end, cell + len)
+}
+
+/// (Neptune, review of 4b1eef0) [`tail_of`] that ends no earlier than `reach` (a root
+/// ask's root window end, which may lie past the cell).
+fn tail_reaching(address: u64, end: u64, reach: u64) -> (u64, u64) {
+    let (cell, len) = window_of(address, end, WINDOW);
     let start = address & !(TAIL_STEP - 1);
-    (start, cell + len - start)
+    (start, (cell + len).max(reach) - start)
 }
 
 /// Of `windows` (start, bytes), the one an ask of `[address, end)` that
@@ -5448,12 +5456,19 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Of `windows` (start, bytes; in order), the longest tail a tail ask at
 /// `address` can take: the first that begins in the ask's cell at or below
 /// the ask's page and ends where the cell ends.
+#[cfg_attr(not(test), allow(dead_code))]
 fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> Option<(u64, u64)> {
     let (cell, len) = window_of(address, end, WINDOW);
+    longest_tail_reaching(windows, address, end, cell + len)
+}
+
+/// (Neptune, review of 4b1eef0) [`longest_tail`] among tails that reach at least `reach`
+/// (and the cell's end): a tail made to a root window's end, past its cell, is found again.
+fn longest_tail_reaching(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64, reach: u64) -> Option<(u64, u64)> {
+    let (cell, len) = window_of(address, end, WINDOW);
     let step = address & !(TAIL_STEP - 1);
-    windows
-        .filter(|&(start, bytes)| start >= cell && start <= step && start + bytes == cell + len)
-        .min()
+    let least = (cell + len).max(reach);
+    windows.filter(|&(start, bytes)| start >= cell && start <= step && start + bytes >= least).min()
 }
 
 /// Whether `[address, address + len)` lies in one title buffer.
@@ -5631,15 +5646,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let (cell, _) = window_of(address, end, WINDOW);
     let named = if unsized_ask && !tails() {
         root_window(address, end)
-    } else if unsized_ask {
-        // (Neptune, review of 7cf01aa) A tail ends no earlier than the root window would:
-        // a root view has no size, and held to its cell it read past its window into freed
-        // memory (RYUKI's DRED device removal, `root_window`).
-        let (start, len) = window_of(address, end, WINDOW);
-        let (cell, reach) = root_window(address, end);
-        (start, (start + len).max(cell + reach) - start)
     } else {
-        window_of(address, end, window())
+        window_of(address, end, if unsized_ask { WINDOW } else { window() })
+    };
+    // (Neptune, review of 4b1eef0) Where a root ask's tail must reach: the end of its root
+    // window ([`root_window`]), past its cell while the title's memory stays committed. A
+    // root view has no size; held to its cell it read past its window into freed memory
+    // (RYUKI's DRED device removal). Asked only for tails of root asks.
+    let root_end = || {
+        let (cell, reach) = root_window(address, end);
+        cell + reach
     };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
@@ -5668,7 +5684,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let key = if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            longest_tail(there, address, end)
+            longest_tail_reaching(there, address, end, root_end())
         } else if any && fine() && !unsized_ask {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             Some(holder(there, address, end).unwrap_or(named))
@@ -5683,7 +5699,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| -> (u64, u64) {
         if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+            let reach = root_end();
+            longest_tail_reaching(there, address, end, reach).unwrap_or_else(|| tail_reaching(address, end, reach))
         } else if any && fine() && !unsized_ask {
             // The windows that begin in the ask's cell at or below the ask (one
             // that begins in a cell below and reaches this far is passed over:
@@ -5861,8 +5878,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, longest_tail_reaching, resolve_card_limits,
+        tail_of, tail_reaching, window_of,
     };
 
     #[test]
@@ -5962,6 +5979,26 @@ mod window_tests {
         // The whole cell's window is the longest tail of all.
         let with_whole = [(cell, WINDOW), tail(0x8_0000)];
         assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1), Some((cell, WINDOW)));
+    }
+
+    /// (Neptune, review of 4b1eef0) A root ask's tail reaches its root window's end past the
+    /// cell, and such a tail is found again by the next ask in the cell.
+    #[test]
+    fn root_tails_reach_the_root_window() {
+        let cell = 0xd_1200_0000u64;
+        let ask = cell + 0x12_3456;
+        let reach = cell + 3 * WINDOW;
+        let made = tail_reaching(ask, ask + 1, reach);
+        assert_eq!(made, (cell + 0x10_0000, 3 * WINDOW - 0x10_0000));
+        // Never shorter than the cell's tail.
+        assert_eq!(tail_reaching(ask, ask + 1, cell + 0x20_0000), tail_of(ask, ask + 1));
+        // Found again; a tail that stops at the cell's end is not enough for it.
+        let cut = tail_of(ask, ask + 1);
+        assert_eq!(longest_tail_reaching([cut, made].into_iter(), ask, ask + 1, reach), Some(made));
+        assert_eq!(longest_tail_reaching([cut].into_iter(), ask, ask + 1, reach), None);
+        // An ask higher in the cell takes the longer one.
+        let higher = cell + 0x30_0000;
+        assert_eq!(longest_tail_reaching([made].into_iter(), higher, higher + 1, reach), Some(made));
     }
 
     /// The setting takes powers of two from 64 KiB to 4 MiB; anything else
