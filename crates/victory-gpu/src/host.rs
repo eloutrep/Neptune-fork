@@ -9678,16 +9678,17 @@ impl Host {
             // (Neptune port) Our present (tearing, waitable) when every frame is shown.
             let before = crate::frametime::before_present();
             let shown = crate::shell::present_maybe(DXGI_PRESENT_DO_NOT_WAIT.0, |flags| {
-                if flags == 0 {
-                    present(p);
-                } else {
-                    // SAFETY: our swap chain; its back buffer was transitioned to PRESENT.
-                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(flags));
-                }
+                if flags == 0 { present(p) } else { p.swap_chain.Present(0, DXGI_PRESENT(flags)).is_ok() }
             });
             if shown.is_some() {
                 crate::frametime::count_present();
                 crate::frametime::presented(&p.swap_chain, before);
+            }
+            // (Neptune port, review of 633d574) Only a present that queued a frame takes a
+            // slot of the waitable object: after a failed one, waiting would cost the full
+            // 100 ms from then on. Timed on the timeline (the submit thread waits here).
+            if shown == Some(true) {
+                showing.next("waiting for room in the swap chain");
                 wait_for_room(p.waitable.as_ref());
             }
             showing.next("the frame meter");
@@ -9858,6 +9859,9 @@ struct Waitable(windows::Win32::Foundation::HANDLE);
 
 impl Drop for Waitable {
     fn drop(&mut self) {
+        if self.0.is_invalid() {
+            return;
+        }
         // SAFETY: our own handle, closed once.
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(self.0);
@@ -9868,8 +9872,9 @@ impl Drop for Waitable {
 /// Presents `p`'s back buffer. With tearing: not while the swap chain is in
 /// exclusive fullscreen (which refuses it); and a present refused with
 /// DXGI_ERROR_INVALID_CALL is sent again without it, and tearing stops for
-/// this presenter. Other failures are logged (the first few).
-fn present(p: &mut Presenter) {
+/// this presenter. Other failures are logged (the first few). Returns whether
+/// a frame was queued.
+fn present(p: &mut Presenter) -> bool {
     let fullscreen = || {
         let mut on = windows::core::BOOL(0);
         // SAFETY: a plain query of our swap chain; the output is not asked for.
@@ -9891,6 +9896,7 @@ fn present(p: &mut Presenter) {
             tracing::warn!(error = %windows::core::Error::from(sent), tearing = tear, "present failed");
         }
     }
+    sent.is_ok()
 }
 
 /// After a present: waits until the swap chain has room for the next frame
