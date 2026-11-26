@@ -192,12 +192,24 @@ impl Dxil {
 /// pipelines from it the same way, the recorder (`crate::replay`) copies it
 /// when the pipeline is created, and a removed device ends the run rather
 /// than making its pipelines again. Only while translations are kept on disk
-/// (`crate::shader_cache::on_disk`): reading it back would be translating it
+/// (the cache has served one, [`cache_serves`]): reading it back would be translating it
 /// again.
 #[cfg(windows)]
 pub(crate) fn drop_dxil() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DROP_DXIL").is_some_and(|v| v == "1"))
+}
+
+/// (Neptune, review of 92a54fe) Whether the shader cache has served a translation
+/// since the start: then translations are kept on disk and [`Shader::dxil`] reads
+/// one back instead of translating again. Asked from here, not by a helper in
+/// `shader_cache.rs`: that whole file is part of the translator's fingerprint
+/// (`build.rs`), so any edit to it makes every cached translation cold. Until the
+/// first hit, nothing is let go (only a cost, never wrong: what comes back is
+/// checked against the hash of what was let go).
+#[cfg(windows)]
+fn cache_serves() -> bool {
+    crate::shader_cache::counts().0 > 0
 }
 
 /// Host DXIL bytes let go since the start, times read back and the bytes
@@ -262,7 +274,7 @@ impl Shader {
     /// `Arc` of the bytes until it is done.
     pub(crate) fn release_dxil(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        if !drop_dxil() || !crate::shader_cache::on_disk() {
+        if !drop_dxil() || !cache_serves() {
             return;
         }
         let Some(Some(t)) = self.translated.get() else { return };
