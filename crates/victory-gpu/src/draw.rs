@@ -99,6 +99,37 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// (Builder) `VICTORY_LOADING_TEXTURES_MS=<ms>` (0, off, by default): on a frame after a light
+/// one (fewer draws than `VICTORY_LOADING_DRAWS`, 200: a loading screen draws a handful), the
+/// frame's early texture pass gets this many milliseconds and up to 512 MB instead of
+/// `VICTORY_EARLY_TEXTURES_MS`'s 40 and 64 MB. The textures the title has put in its slots while
+/// it loads then go up during the loading screen instead of in the world's first minutes
+/// (claude-be37372: ~4,000-5,400 waiting through the run). Bounded per frame: the title's
+/// watchdog ends the run after ~20 s without a frame, so no frame waits past the budget here.
+/// Clamped to 250 ms. Only while the card has room (the pass stops where `resource::room`
+/// says no).
+fn loading_textures_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_LOADING_TEXTURES_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(250);
+        if ms > 0 {
+            tracing::info!(ms, draws = loading_draws(), "textures go up during light frames (VICTORY_LOADING_TEXTURES_MS)");
+        }
+        ms
+    })
+}
+
+/// `VICTORY_LOADING_DRAWS` (200): a frame with fewer draws counts as light
+/// ([`loading_textures_ms`]).
+fn loading_draws() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_LOADING_DRAWS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(200))
+}
+
+/// Early texture passes run with the light-frame budget ([`loading_textures_ms`]), since the
+/// start; said with the bake line.
+static LOADING_PASSES: AtomicU64 = AtomicU64::new(0);
+
 /// The pixel shaders of the title's decoration bake (the title:
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
@@ -1695,13 +1726,33 @@ impl State {
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        // (Builder) Draws the previous frame had, counted at each frame's first early pass.
+        static DRAWN_AT: AtomicU64 = AtomicU64::new(0);
+        static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
+            let now = drawn();
+            let before = DRAWN_AT.swap(now, Ordering::Relaxed);
+            LIGHT.store(now.saturating_sub(before) < loading_draws(), Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+        let loading_ms = loading_textures_ms();
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
+        } else if first && loading_ms > 0 && LIGHT.load(Ordering::Relaxed) {
+            // A light frame (a loading screen): more of the textures the title has put in its
+            // slots go up now, before the world's frames ask for them.
+            let n = LOADING_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    frame,
+                    passes = n,
+                    uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
+                    "a light frame: textures picked by index go up with the loading budget (VICTORY_LOADING_TEXTURES_MS)"
+                );
+            }
+            (loading_ms, 512 << 20)
         } else if first && early_ms > 0 {
             (early_ms, 64 << 20)
         } else {
