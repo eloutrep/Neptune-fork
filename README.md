@@ -1,3 +1,72 @@
+# Neptune-fork: VIctory tuned for an NVIDIA RTX 3060
+
+A fork of [YukiRyuu/RYUKI-7900XT](https://github.com/YukiRyuu/RYUKI-7900XT) (itself
+from avatarmanz/VIctory-7900XTX and [Marvisak/VIctory](https://github.com/Marvisak/VIctory)),
+with work from codec_d's cool_fox, Op-lite/victory-scarlett, trustno1-coder/VIctory-NVIDIA
+and Neptune-VE. VIctory is a compatibility layer that runs an Xbox Series title natively on
+Windows from files the user supplies.
+
+**This repository contains no game files, code or assets.** You need your own copy of the
+game. It is not affiliated with or endorsed by the game's developer or publisher.
+
+## The PC it is tuned on
+
+| | |
+|---|---|
+| GPU | NVIDIA GeForce RTX 3060, 12 GB |
+| CPU | Intel Core i7-10700F (8 cores, 16 threads) |
+| RAM | 48 GB |
+| Setting used | the title's **Series S** profile (1080p), ray tracing off, the game's own FSR |
+
+## Where it stands (2026-11-27)
+
+| | |
+|---|---|
+| Opening scene, Series S | about 10-11 fps (from about 6 fps at 4K Series X when this fork started) |
+| Input to display | about 95 ms (from about 185 ms) |
+| Cutscene models and faces | load in instead of staying placeholders (storage scheduling fix) |
+
+The limit is the CPU: the title's threads spend most of their time waiting on the layer's
+command translation (descriptor tables about 20 %, title-memory lookups about 15 % of the
+translation threads) and on copying the card's results back into title memory.
+
+## What this fork adds
+
+- **In-game settings panel**: F10, or View + Menu on a controller. Console profile (Series S /
+  Series X), ray tracing, upscaler, ambient light, haze limit, texture recheck interval,
+  loading-screen texture budget, frames queued, tearing. Saved to `victory-settings.txt`
+  beside `victory.exe`, applied at the next start (`VICTORY_SETTINGS=0` ignores the file).
+- **Storage scheduling**: DirectStorage workers default to the physical cores, oldest batch
+  first (`VICTORY_DSTORAGE_WORKERS`, `VICTORY_DSTORAGE_OLDEST_FIRST`): with every logical
+  processor the title's own threads were crowded out and models stayed placeholders.
+- **Textures**: guarded textures rechecked every 32 frames (`VICTORY_TEXTURE_HASH_EVERY`),
+  a larger texture budget on loading screens (`VICTORY_LOADING_TEXTURES_MS` / `_MB`),
+  cutscene face bakes given their time (cool_fox's 40 ms / 10 s).
+- **NVIDIA present path**: tearing in a window, a waitable swap chain (`VICTORY_FRAME_LATENCY`),
+  Alt+Enter off; a frame-time dump with latency columns (`VICTORY_FRAMETIME_DUMP`).
+- **Memory**: victory-scarlett's memory set (all opt-in), heap identity and RAW view bounds
+  from VIctory-NVIDIA, BC7 rotation and DXBC extent fixes.
+- **Optional**: the PC FidelityFX DLL in place of the title's upscaler (`VICTORY_FSR_DLL`),
+  sampled colour views (`VICTORY_TEXTURE_COLOR_VIEWS`), material depth planes
+  (`VICTORY_DEPTH_PLANE_INLINE`), pipeline bind-ahead (`VICTORY_PIPELINE_BIND_AHEAD`).
+- **Tools**: `tools/measure.ps1` (measured runs), `tools/play-zm.ps1` (minimal launcher;
+  `VICTORY_ZM_CONSOLE=series-s`), a deadlock-free sampling profile (`VICTORY_PROFILE_LEAF=1`),
+  diagnostics counters for the descriptor-table work.
+
+Known issues: bright patches on cloth and metal, overexposed sun, dark rooms without ray
+tracing (`VICTORY_BVH_BUILDER=1` lights them at about 25 ms of GPU a frame).
+
+## Branches
+
+`main` is the most advanced build. The others keep each step: `perf/run-queue` (performance
+and the panel), `codex/nvidia-leonida-integration` (VIctory-NVIDIA fixes), `codex/lighting-artifacts`,
+`perf/ryuki-base`, `perf/stream-defaults`, `perf/fsr-redirect`, `texture/*`, and the old
+Neptune base `perf/full-parity`.
+
+---
+
+# The upstream README (RYUKI-7900XT)
+
 # VIctory on an RX 7900 XT
 
 A fork of [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX),
