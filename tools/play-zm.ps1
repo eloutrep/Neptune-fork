@@ -24,4 +24,7 @@ $log = Join-Path $PSScriptRoot "stats$Tag.log"
 Get-ChildItem Env:VICTORY_* | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } | Set-Content (Join-Path $PSScriptRoot "env$Tag.txt")
 if (-not $env:VICTORY_LOG) { $env:VICTORY_LOG = 'victory_gpu=info,warn' }
 $argv = @('run', "`"$Game`"", '--execute')
+# VICTORY_ZM_CONSOLE=series-s|series-x in -Env picks the console model (`--console`); it is the
+# launcher's own and is not left in the game's environment. Unset: the game's default (Series X).
+if ($env:VICTORY_ZM_CONSOLE) { $argv += @('--console', $env:VICTORY_ZM_CONSOLE.Trim()); Remove-Item Env:VICTORY_ZM_CONSOLE }
 Start-Process -FilePath $exe -ArgumentList $argv -NoNewWindow -Wait -RedirectStandardError $log -RedirectStandardOutput "$log.out"
