@@ -8,6 +8,7 @@ mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+mod settings_file;
 mod shader;
 mod translate;
 #[cfg(windows)]
@@ -139,9 +140,11 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory). Unset:
+        /// `VICTORY_CONSOLE` (`series-s`; the in-game settings panel writes
+        /// it), else Series X.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -168,7 +171,11 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // (Neptune) The in-game settings panel's file, before anything reads a
+    // switch (the log's own included).
+    let settings = settings_file::apply();
     victory_core::logging::init("info");
+    settings_file::log(&settings);
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
@@ -225,6 +232,7 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            let console = settings_file::console(console);
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]

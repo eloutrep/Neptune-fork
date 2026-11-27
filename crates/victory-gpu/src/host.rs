@@ -3901,6 +3901,8 @@ mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
+/// (Neptune) The in-game settings panel on the picture (`crate::settings`).
+mod overlay;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -9100,6 +9102,8 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// (Neptune) The in-game settings panel (F10).
+    overlay: overlay::Overlay,
     /// (Neptune port) The swap chain's flags ([`swap_flags`]), the same at every resize.
     flags: DXGI_SWAP_CHAIN_FLAG,
     /// (Neptune port) Whether presents may tear ([`tearing`]); off for good once refused.
@@ -9776,6 +9780,7 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
+            p.overlay.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -9841,6 +9846,7 @@ impl Host {
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
+            p.overlay.frame();
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -9933,6 +9939,7 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                overlay: overlay::Overlay::new(),
                 flags: swap_flags(&factory),
                 tearing: tearing(&factory),
                 waitable,

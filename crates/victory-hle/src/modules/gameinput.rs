@@ -1613,10 +1613,33 @@ mod host {
             if slot == 0 {
                 pad.buttons |= super::auto_buttons();
             }
+            // (Neptune) The in-game settings panel: View and Menu together
+            // show it; while it is shown the first pad drives it and the
+            // title sees every pad at rest.
+            if slot == 0 {
+                let b = pad.buttons;
+                victory_gpu::settings::pad([
+                    b & VIEW != 0 && b & MENU != 0,
+                    b & UP != 0,
+                    b & DOWN != 0,
+                    b & LEFT != 0,
+                    b & RIGHT != 0,
+                    b & A != 0,
+                    b & B != 0,
+                ]);
+            }
+            if victory_gpu::settings::shown() {
+                pad = PadState::default();
+            }
             Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            // (Neptune) The settings panel takes the keyboard while shown
+            // (`victory_gpu::settings::poll_keys` reads it itself).
+            if victory_gpu::settings::shown() {
+                return Vec::new();
+            }
             let mut down = scripted();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
