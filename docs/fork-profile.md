@@ -209,3 +209,35 @@ Pipeline fields now retain two decimal places: a single event among the
 64 usual frames is visible rather than rounding back to zero. A regression
 covers that mean/formatting case. Counter reads remain unsynchronized telemetry;
 workers completing between reads may fall on adjacent frame boundaries.
+
+## Sampled colour views: lighting/material experiment (2026-11-26)
+
+The user reports steady bright reflective patches on cloth and glitches on
+metal. The screenshot is evidence of the defect, not proof of its cause.
+One concrete candidate is the existing `descriptor::host::fits` shortcut:
+for a typed texture it replaces a requested same-family SRV format with the
+allocation's format. That can lose the requested linear/sRGB interpretation.
+
+`VICTORY_TEXTURE_COLOR_VIEWS=trace` observes those requests without changing
+allocations or views. The bounded INFO log names the resource format, requested
+format and whether the requested interpretation was preserved. `=1` opts into
+typeless allocations for sampled single-sample 2D RGBA8, BGRA8, BGRX8, BC1/2/3
+and BC7 textures. Render targets, depth, unordered access, deny-SRV resources,
+other dimensions and other numeric formats keep their existing allocation.
+The host's format support is checked; unavailable support or failed typeless
+creation falls back to the old typed path and is logged.
+
+Omitted views recover the original typed format, full mip chain and full 2D
+array. Explicit UNKNOWN-format views recover only that format and retain their
+dimension, mip and array selection. Explicit linear or sRGB requests remain
+distinct. The GPU regression reads the same RGBA bytes through both views:
+128/255 is about 0.502 linearly and 0.216 after sRGB decoding; alpha stays
+linear. A success readback marker is required before claiming the hardware
+test ran; a no-host skip is explicitly reported.
+
+The switch defaults off. This changes neither shader arithmetic nor exposure,
+and leaves shader-cache fingerprint inputs untouched. Preserve D:\RyukiCache.
+Validate actual in-game view coercions with trace mode, then compare `=1` in
+the same scene with the same pipeline seed and tuned streaming settings
+(`VICTORY_DSTORAGE_WORKERS=physical;VICTORY_DSTORAGE_OLDEST_FIRST=1`). No lighting
+fix, visual-parity or performance gain is established by source review alone.

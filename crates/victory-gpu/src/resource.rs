@@ -11,6 +11,9 @@ use std::ptr::NonNull;
 
 use victory_formats::texture;
 
+#[cfg(windows)]
+pub(crate) mod color_views;
+
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
@@ -2896,6 +2899,17 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    host_texture_with_color_views(desc, state, clear, reserved, true)
+}
+
+#[cfg(windows)]
+fn host_texture_with_color_views(
+    desc: &ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    reserved: bool,
+    preserve_color_views: bool,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2933,6 +2947,10 @@ fn host_texture_as(
     // their unordered access views plain UNORM.
     if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
         d.format = family(d.format);
+    }
+    let typed_format = d.format;
+    if preserve_color_views && clear.is_null() {
+        d.format = color_views::format(&host.device, d.format, d.flags, d.dimension, d.sample_count);
     }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
@@ -3004,6 +3022,11 @@ fn host_texture_as(
         }
     };
     if let Err(e) = &made {
+        if d.format != typed_format {
+            tracing::warn!(error = %e, format = d.format, fallback = typed_format,
+                "typeless sampled colour creation failed; retrying typed allocation");
+            return host_texture_with_color_views(desc, state, clear, reserved, false);
+        }
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
