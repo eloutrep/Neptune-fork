@@ -118,7 +118,7 @@ struct Last {
 }
 
 /// (Neptune) How often a guarded texture the guard saw no write to is hashed
-/// all the same, in frames (`VICTORY_TEXTURE_HASH_EVERY`, 8 unless given,
+/// all the same, in frames (`VICTORY_TEXTURE_HASH_EVERY`, 32 unless given (8 before, user's choice),
 /// 1..=256): the textures take turns by address. Only for changes the guard
 /// cannot see (a write through another view of the same pages); a longer
 /// turn hashes less (~27 MB a frame at 8 in Series S, run timeline-ss, of
@@ -126,7 +126,7 @@ struct Last {
 fn hash_every() -> u64 {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_HASH_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(8, |n| n.clamp(1, 256))
+        std::env::var("VICTORY_TEXTURE_HASH_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(32, |n| n.clamp(1, 256))
     })
 }
 

@@ -183,6 +183,36 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// (Neptune) The early pass's budget in a loading screen or menu: a frame
+/// whose last frame drew fewer than `VICTORY_LOADING_DRAWS` (400; 0: never)
+/// gets `VICTORY_LOADING_TEXTURES_MS` (200) and `VICTORY_LOADING_TEXTURES_MB`
+/// (512) instead of [`early_budgets`]' (40 ms, 64 MB): textures picked by
+/// index go to the card while the title shows its loading screen, instead of
+/// popping in during the first gameplay frames. A loading screen runs at a
+/// lower rate meanwhile (the user's choice: it may last a little longer).
+/// `None`: a gameplay frame, or the mode is off.
+fn loading_budget() -> Option<(u64, u64)> {
+    static SET: std::sync::OnceLock<(u32, u64, u64)> = std::sync::OnceLock::new();
+    let (draws, ms, mb) = *SET.get_or_init(|| {
+        let n = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default);
+        let set = (
+            n("VICTORY_LOADING_DRAWS", 400).min(u64::from(u32::MAX)) as u32,
+            n("VICTORY_LOADING_TEXTURES_MS", 200),
+            n("VICTORY_LOADING_TEXTURES_MB", 512).clamp(1, 4096),
+        );
+        tracing::info!(draws = set.0, ms = set.1, mb = set.2, "loading-screen texture pass (VICTORY_LOADING_DRAWS / _TEXTURES_MS / _TEXTURES_MB)");
+        set
+    });
+    let last = crate::frame::PRESENTED_DRAWS.load(Ordering::Relaxed);
+    (draws > 0 && ms > 0 && last < draws).then(|| {
+        LOADING_PASSES.fetch_add(1, Ordering::Relaxed);
+        (ms, mb << 20)
+    })
+}
+
+/// (Neptune) Early passes run with the loading-screen budget ([`loading_budget`]).
+pub(crate) static LOADING_PASSES: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`VICTORY_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -2567,7 +2597,7 @@ impl State {
             return;
         }
         let budget = if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            loading_budget().unwrap_or((early_ms, 64 << 20))
         } else {
             return;
         };
