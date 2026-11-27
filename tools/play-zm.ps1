@@ -15,6 +15,8 @@ Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $keep } | ForEach-Ob
 $set = [ordered]@{}
 foreach ($pair in ($Env -split ';')) { if ($pair -match '^\s*([A-Z0-9_]+)\s*=\s*(.*)$') { $set[$Matches[1]] = $Matches[2] } }
 foreach ($k in $set.Keys) { Set-Item -Path ("Env:" + $k) -Value $set[$k] }
+# A measured run takes only what -Env gives: not the in-game settings panel's file (victory-settings.txt).
+$env:VICTORY_SETTINGS = '0'
 $env:VICTORY_GAME_DIR = Split-Path -Parent (Resolve-Path -LiteralPath $Game)
 if (Get-Process victory -ErrorAction SilentlyContinue) { 'The game is already running.'; exit 1 }
 Set-Location $PSScriptRoot

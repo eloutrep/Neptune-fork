@@ -76,6 +76,8 @@ pub mod replay;
 mod residency;
 pub mod resource;
 pub mod root;
+/// (Neptune) The in-game settings panel's choices and input (F10).
+pub mod settings;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
