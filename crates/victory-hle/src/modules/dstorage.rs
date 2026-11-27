@@ -526,22 +526,22 @@ impl Drop for Queue {
 
 type QueueRef = *const Instance<Queue>;
 
-/// (F10) `VICTORY_DSTORAGE_OLDEST_FIRST` (fox port: default 0 = the fox
-/// base's order until an A/B run; 1 our tree's default; 2: over priority
-/// classes too): workers take the reads of the oldest
+/// (F10) `VICTORY_DSTORAGE_OLDEST_FIRST` (default 1 since the Neptune A/B
+/// below; 0: the fox base's order; 2: over priority classes too): workers
+/// take the reads of the oldest
 /// batch first. The title retires its batches strictly oldest first and
 /// blocks its frame thread when 16 are outstanding, so the oldest one
 /// decides when it goes on.
 fn oldest_first() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var("VICTORY_DSTORAGE_OLDEST_FIRST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u8).min(2))
+    *MODE.get_or_init(|| std::env::var("VICTORY_DSTORAGE_OLDEST_FIRST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1u8).min(2))
 }
 
 /// How many storage workers run at once (soldsawn 0bba762,
 /// `VICTORY_DSTORAGE_WORKERS=<n>` sets it outright, 1..=64;
-/// `VICTORY_DSTORAGE_WORKERS=physical`: the PC's PHYSICAL cores, not its
-/// logical processors, our tree's default; unset: the fox base's every
-/// logical processor). The pool reads, inflates and
+/// `VICTORY_DSTORAGE_WORKERS=physical` or unset (the default): the PC's
+/// PHYSICAL cores, not its logical processors; `logical`: every logical
+/// processor, the fox base's count). The pool reads, inflates and
 /// unpacks in parallel; SMT twins add little and crowd the submitting
 /// thread and the copies. The author on an 8c/16t PC: copying back
 /// 2.4-3.5 ms/MB with 8 against 5.7 ms/MB with 16.
@@ -549,13 +549,21 @@ fn worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        // (Fox port) Unset: the fox base's count (every logical processor)
-        // until an A/B run; `physical` (our tree's default): the physical
-        // cores; a number 1..=64: that many.
+        // Unset or `physical`: the physical cores; `logical`: every logical
+        // processor; a number 1..=64: that many.
         match std::env::var("VICTORY_DSTORAGE_WORKERS").ok().as_deref().map(str::trim) {
+            Some("logical") => logical,
             Some("physical") => physical_cores().unwrap_or_else(|| (logical / 2).max(2)).clamp(1, 32),
             Some(v) => v.parse::<usize>().ok().filter(|n| (1..=64).contains(n)).unwrap_or(logical),
-            None => logical,
+            // (Neptune A/B willy-stream-base / -tuned, i7-10700F 8c/16t, same
+            // binary and seed) Every logical processor (16) against the
+            // physical cores (8) with oldest first: reads took ~0 ms either way,
+            // but with 16 the title submitted its reads up to 2.1 s late and
+            // saw them done up to 2.5 s late (p95, opening scene): its own
+            // threads were crowded out. With 8: 63 % more streamed in the
+            // same 6 minutes, and the opening scene's models came in instead
+            // of staying placeholders. `VICTORY_DSTORAGE_WORKERS=logical`: 16.
+            None => physical_cores().unwrap_or_else(|| (logical / 2).max(2)).clamp(1, 32),
         }
     })
 }
