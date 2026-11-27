@@ -4124,12 +4124,49 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         once!(view, own, "view format of another family");
         return false;
     }
+    crate::resource::color_views::note_view(own, view, unordered);
     if let Some(format) = format
         && !typeless
     {
         *format = d.Format;
     }
     true
+}
+
+/// Supply the typed defaults lost when a sampled colour texture is made
+/// typeless. Explicit descriptors retain their dimension and mip/array range.
+fn color_srv_defaults(
+    desc: &mut Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    own: &D3D12_RESOURCE_DESC,
+    inherited: Option<DXGI_FORMAT>,
+) {
+    let Some(format) = inherited else { return };
+    if let Some(desc) = desc {
+        if desc.Format == DXGI_FORMAT_UNKNOWN {
+            desc.Format = format;
+        }
+        return;
+    }
+    let mut whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    if own.DepthOrArraySize > 1 {
+        whole.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        whole.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+            MipLevels: u32::MAX,
+            ArraySize: u32::from(own.DepthOrArraySize),
+            ..Default::default()
+        };
+    } else {
+        whole.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        whole.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+            MipLevels: u32::MAX,
+            ..Default::default()
+        };
+    }
+    *desc = Some(whole);
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -4277,6 +4314,16 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                // Explicit original-format views also cover omitted/UNKNOWN
+                // descriptors after the optional colour allocation change.
+                if crate::resource::color_views::preserves() {
+                    // SAFETY: the host copy holds this resource alive.
+                    let own = unsafe { texture.GetDesc() };
+                    let inherited = crate::resource::color_views::inherited_format(
+                        crate::resource::view_format(resource), &own,
+                    );
+                    color_srv_defaults(&mut desc, &own, inherited);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
@@ -4984,6 +5031,171 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One set of texel bytes has two valid interpretations. Losing the
+    /// requested sRGB view makes a middle-grey colour sample about 0.50
+    /// instead of 0.22; alpha remains linear in both views.
+    #[test]
+    fn sampled_color_views_keep_their_linear_and_srgb_values_on_gpu() {
+        use windows::core::s;
+        let Some(host) = host() else {
+            eprintln!("skipping sampled colour GPU readback: no D3D12 host");
+            return;
+        };
+        let device = &host.device;
+        let mut texture: Option<ID3D12Resource> = None;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // SAFETY: a one-texel resource and owned output pointer.
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture,
+            ).unwrap();
+        }
+        let texture = texture.unwrap();
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            }).unwrap()
+        };
+        let first = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let stride = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        for (i, requested) in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB].into_iter().enumerate() {
+            // The first descriptor is omitted: the production default path
+            // must recover UNORM instead of making a null typeless SRV.
+            let mut view = (i != 0).then_some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: requested,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            });
+            color_srv_defaults(&mut view, &desc, Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+            let mut view = view.unwrap();
+            let mut format = view.Format;
+            assert!(fits(&texture, Some(&mut format), false));
+            assert_eq!(format, requested, "the typed view must not become the resource's format");
+            view.Format = format;
+            unsafe { device.CreateShaderResourceView(&texture, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: first.ptr + i * stride as usize,
+            }); }
+        }
+        let code = crate::host::compile(r#"
+Texture2D<float4> linear_tex : register(t0);
+Texture2D<float4> srgb_tex : register(t1);
+RWStructuredBuffer<float4> result : register(u0);
+[RootSignature("DescriptorTable(SRV(t0, numDescriptors=2)), UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main() {
+    result[0] = linear_tex.Load(int3(0, 0, 0));
+    result[1] = srgb_tex.Load(int3(0, 0, 0));
+}
+"#, s!("main"), s!("cs_5_1")).unwrap();
+        let root: Option<ID3D12RootSignature> = Some(unsafe { device.CreateRootSignature(0, &code).unwrap() });
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap()
+        };
+        let (upload, data) = host.upload_buffer(256).unwrap();
+        let output = host.uav_buffer(32).unwrap();
+        let readback = host.read_back_buffer(32).unwrap();
+        let list = host.new_list().unwrap();
+        // SAFETY: owned buffers, one texel, descriptors and root bindings
+        // stay alive until the synchronous execution below completes.
+        unsafe {
+            std::ptr::copy_nonoverlapping([128u8, 64, 192, 128].as_ptr(), data, 4);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 1, Height: 1, Depth: 1, RowPitch: 256,
+                    },
+                } },
+            };
+            let cmds = &list.list;
+            cmds.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            cmds.ResourceBarrier(&[crate::host::transition(&texture,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            cmds.SetDescriptorHeaps(&[Some(heap.clone())]);
+            cmds.SetComputeRootSignature(root.as_ref().unwrap());
+            cmds.SetPipelineState(&pso);
+            cmds.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            cmds.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            cmds.Dispatch(1, 1, 1);
+            cmds.ResourceBarrier(&[crate::host::transition(&output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            cmds.CopyBufferRegion(&readback, 0, &output, 0, 32);
+            list.close();
+            host.execute(&[&list]);
+            device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped)).unwrap();
+            let actual: [f32; 8] = std::slice::from_raw_parts(mapped.cast::<f32>(), 8).try_into().unwrap();
+            readback.Unmap(0, None);
+            for (i, byte) in [128u8, 64, 192, 128].into_iter().enumerate() {
+                let linear = f32::from(byte) / 255.0;
+                let decoded = if i == 3 { linear } else { ((linear + 0.055) / 1.055).powf(2.4) };
+                assert!((actual[i] - linear).abs() < 0.003, "linear sample {actual:?}");
+                assert!((actual[4 + i] - decoded).abs() < 0.003, "sRGB sample {actual:?}");
+            }
+            eprintln!("sampled colour GPU readback, linear then sRGB: {actual:?}");
+        }
+    }
+
+    #[test]
+    fn default_color_views_keep_arrays_and_explicit_unknown_ranges() {
+        let own = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 6,
+            MipLevels: 5,
+            ..Default::default()
+        };
+        let mut desc = None;
+        color_srv_defaults(&mut desc, &own, Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        let whole = desc.unwrap();
+        assert_eq!(whole.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
+        let all = unsafe { whole.Anonymous.Texture2DArray };
+        assert_eq!((all.FirstArraySlice, all.ArraySize, all.MostDetailedMip, all.MipLevels), (0, 6, 0, u32::MAX));
+        let mut explicit = Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    FirstArraySlice: 2, ArraySize: 3, MostDetailedMip: 1, MipLevels: 2,
+                    ..Default::default()
+                },
+            },
+        });
+        color_srv_defaults(&mut explicit, &own, Some(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+        let explicit = explicit.unwrap();
+        assert_eq!(explicit.Format, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        let range = unsafe { explicit.Anonymous.Texture2DArray };
+        assert_eq!((range.FirstArraySlice, range.ArraySize, range.MostDetailedMip, range.MipLevels), (2, 3, 1, 2));
+    }
 
     /// (fxceless #927) The unsigned twin of a 16-bit float or signed format has its layout,
     /// and only buffer views in such a format are shown as another view.
