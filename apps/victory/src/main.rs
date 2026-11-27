@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod launch_file;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -171,6 +172,9 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // A named play executable can open the title without command-line
+    // arguments. Explicit CLI commands retain their existing behavior.
+    let auto_game = launch_file::apply()?;
     // (Neptune) The in-game settings panel's file, before anything reads a
     // switch (the log's own included).
     let settings = settings_file::apply();
@@ -181,7 +185,20 @@ fn main() -> Result<()> {
     if victory_hle::modules::audio::capture::child() {
         return Ok(());
     }
-    let cli = Cli::parse();
+    let cli = if let Some(exe) = auto_game {
+        Cli {
+            command: Command::Run {
+                exe,
+                unimplemented: Unimplemented::Trap,
+                strict: false,
+                execute: true,
+                console: None,
+                title_args: Vec::new(),
+            },
+        }
+    } else {
+        Cli::parse()
+    };
     match cli.command {
         Command::Inspect {
             file,

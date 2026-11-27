@@ -103,6 +103,14 @@ fn relaunch_args(
     exe: &str,
     args: &str,
 ) -> Vec<std::ffi::OsString> {
+    // A direct-play executable has no original CLI. Relaunch with the same
+    // canonical command as a normal launch, preserving the inherited console
+    // and internal process-handle environment instead of reapplying a preset.
+    let ours = if ours.is_empty() {
+        vec!["run".into(), current.to_os_string(), "--execute".into()]
+    } else {
+        ours
+    };
     let mut out: Vec<_> = ours.into_iter().take_while(|a| a != "--").collect();
     // `runtime` makes the image path absolute when it maps the title, so a
     // relative launch argument is not textually equal to it. Normalise the
@@ -235,6 +243,15 @@ static EVENTS_VTABLE: Methods<4> = Methods([
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn a_direct_play_relaunch_supplies_the_host_command() {
+        let current = std::ffi::OsStr::new("G:/game.exe");
+        let again = relaunch_args(Vec::new(), current, "G:/other.exe", "-config=x");
+        assert_eq!(again, ["run", "G:/other.exe", "--execute", "--", "-config=x"].map(std::ffi::OsString::from));
+        let same = relaunch_args(Vec::new(), current, "", "");
+        assert_eq!(same, ["run", "G:/game.exe", "--execute"].map(std::ffi::OsString::from));
+    }
 
     #[test]
     fn a_relaunch_keeps_our_options() {
