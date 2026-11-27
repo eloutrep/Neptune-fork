@@ -442,6 +442,7 @@ const S_HARD_FAULTS: usize = 11;
 fn sample() -> [u64; S] {
     let (tu, tk) = thread_times();
     let (pu, pk) = process_times();
+    let [pipelines_made, pipelines_loaded] = crate::pipeline::library_counts();
     [
         tu,
         tk,
@@ -449,10 +450,9 @@ fn sample() -> [u64; S] {
         pk,
         page_faults(),
         crate::draw::drawn(),
-        // (Not fed in the fox base yet: pipelines made / loaded, staging
-        // reused / made, hard faults.)
-        0,
-        0,
+        pipelines_made,
+        pipelines_loaded,
+        // Not fed yet: staging reused / made and hard faults.
         0,
         0,
         free_mb(),
@@ -511,7 +511,7 @@ fn text(f: &Frame, fia_max: f64) -> String {
          recording, all threads: {:.1} ms in {:.0} calls; all submit calls {:.1} ms | textures: refresh {:.1} ms ({:.1} waiting for memory to hold \
          still), {:.0} uploads, staging {:.0} made {:.0} reused | remapping: {:.0} calls {:.1} ms ({:.1} waiting for \
          readers, {:.1} in our notes of it); cpu view {:.0} calls {:.0} pages {:.1} ms | frame thread streaming: mapping {:.1} ms in {:.0} calls ({:.0} on \
-         other threads), {:.0} not-complete polls {:.1} ms, enqueue blocked {:.1} ms, batches outstanding {:.0} | pipelines: {:.0} made, {:.0} loaded, {:.1} ms waited | disk: {:.0} reads {:.1} MB {:.1} worker ms | \
+         other threads), {:.0} not-complete polls {:.1} ms, enqueue blocked {:.1} ms, batches outstanding {:.0} | pipelines: {:.2} made, {:.2} loaded, {:.1} ms waited | disk: {:.0} reads {:.1} MB {:.1} worker ms | \
          faults: {:.0} page, {:.0} guard{} | process: {:.0} user {:.0} kernel ms | pacing, all threads {:.1} ms | {:.0} \
          draws | {:.0} MB free | found on a slow core: the render thread {:.0} of {:.0} looks, the submit thread {:.0} of {:.0}, recording threads {:.0} of {:.0} | {}",
         f.us / 1e3,
@@ -790,6 +790,16 @@ mod tests {
         assert!(out[2].starts_with("long frame 3 at 3.0 s: 400 ms |"), "{}", out[2]);
         assert!(out[2].contains("in the present call 40.0 "), "{}", out[2]);
         assert!(out[2].contains(" 400 uploads"), "{}", out[2]);
+    }
+
+    /// Even one event in a 64-frame group remains visible.
+    #[test]
+    fn sparse_pipeline_activity_is_not_rounded_to_zero() {
+        let mut frames: Vec<Frame> = (0..RECENT).map(|i| frame(i as u64, 150.0)).collect();
+        frames[0].s[S_PIPELINES_MADE] = 1.0;
+        frames[0].s[S_PIPELINES_LOADED] = 2.0;
+        let out = lines(&frames, 150_000.0, 9.6);
+        assert!(out[1].contains("pipelines: 0.02 made, 0.03 loaded"), "{}", out[1]);
     }
 
     #[test]

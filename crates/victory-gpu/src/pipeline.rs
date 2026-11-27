@@ -101,6 +101,14 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Cumulative pipeline-library activity for frame-log snapshots. Without a
+/// library, MADE counts create attempts; with one, completed creations.
+#[cfg(windows)]
+pub(crate) fn library_counts() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [library::MADE.load(Relaxed), library::LOADED.load(Relaxed)]
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -594,6 +602,26 @@ pub(crate) fn bound(this: This) {
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+    }
+}
+
+/// A THIN recording has bound this pipeline. Give its compiler a head start,
+/// without changing when a draw may use it or marking an unused PSO as used.
+#[cfg(windows)]
+pub(crate) fn recording_bind(this: This) {
+    if this.is_null() {
+        return;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PIPELINE_BIND_AHEAD").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pipeline compilation is hinted at THIN recording-time binds (VICTORY_PIPELINE_BIND_AHEAD=1)");
+        }
+        on
+    });
+    if on {
+        make::recording_bind(&pipeline(this).host);
     }
 }
 
