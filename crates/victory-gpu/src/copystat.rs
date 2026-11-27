@@ -1240,6 +1240,14 @@ pub(crate) fn log(frames: f64) {
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
+    {
+        // (Neptune) The fresh descriptor tables (`draw.rs` `TABLE_STATS`).
+        let t: Vec<f64> = crate::draw::TABLE_STATS.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "fresh descriptor tables per frame: {:.0} asked, {:.0} left as they were, {:.0} found in the list's cache and gone through ({:.2} ms all threads), {:.0} made anew ({:.0} entries, {:.0} of them constant buffers; {:.2} ms all threads); of those made anew, {:.0} without a constant buffer, {:.0} made before in the last 2 frames ({:.0} of them without a constant buffer)",
+            t[0], t[1], t[2], t[7] / 1e6, t[3], t[4], t[5], t[6] / 1e6, t[10], t[8], t[9]
+        );
+    }
     tracing::info!(
         "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
