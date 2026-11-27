@@ -117,6 +117,19 @@ struct Last {
     hot_until: u64,
 }
 
+/// (Neptune) How often a guarded texture the guard saw no write to is hashed
+/// all the same, in frames (`VICTORY_TEXTURE_HASH_EVERY`, 8 unless given,
+/// 1..=256): the textures take turns by address. Only for changes the guard
+/// cannot see (a write through another view of the same pages); a longer
+/// turn hashes less (~27 MB a frame at 8 in Series S, run timeline-ss, of
+/// which 0-1.5 MB had changed) and finds such a change that much later.
+fn hash_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(8, |n| n.clamp(1, 256))
+    })
+}
+
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
@@ -1446,13 +1459,12 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(hash_every());
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {

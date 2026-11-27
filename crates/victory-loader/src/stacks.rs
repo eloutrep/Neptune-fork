@@ -219,6 +219,30 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     (frames, (info.priority, info.base_priority, info.affinity))
 }
 
+/// (Neptune) The thread's current instruction only, as a one-frame stack:
+/// for the sampling profile (`VICTORY_PROFILE_LEAF=1`). Nothing between the
+/// suspend and the resume takes a lock: [`frames_of`]'s unwinder looks up
+/// function tables under the system's lock, which a thread suspended inside
+/// an exception dispatch holds (the title raises guard-page and trapped-
+/// instruction exceptions all the time), and the profile then hung the
+/// game four seconds in (run profile-ss-34de722).
+pub(crate) fn top_of(thread: HANDLE) -> Vec<u64> {
+    // SAFETY: zeroed is a valid CONTEXT.
+    let mut context = Aligned(unsafe { std::mem::zeroed() });
+    context.0.ContextFlags = CONTEXT_FULL_AMD64;
+    // SAFETY: a thread of this process that is not this one; suspended,
+    // read, resumed, nothing else in between.
+    let read = unsafe {
+        if SuspendThread(thread) == u32::MAX {
+            return Vec::new();
+        }
+        let read = GetThreadContext(thread, &mut context.0) != 0;
+        ResumeThread(thread);
+        read
+    };
+    if read { vec![context.0.Rip] } else { Vec::new() }
+}
+
 pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.

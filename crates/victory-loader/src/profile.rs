@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::crash::locate;
-use crate::stacks::{frames_of, name_of, other_threads, start_of};
+use crate::stacks::{frames_of, name_of, other_threads, start_of, top_of};
 
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
@@ -75,6 +75,10 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
 
 fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32) {
     std::thread::sleep(from.saturating_sub(start.elapsed()));
+    // (Neptune) `VICTORY_PROFILE_LEAF=1`: the current instruction only, no
+    // unwinding (`crate::stacks::top_of`: the unwinder can deadlock with a
+    // thread suspended in an exception dispatch).
+    let leaf = std::env::var_os("VICTORY_PROFILE_LEAF").is_some_and(|v| v == "1");
     eprintln!("VIctory: the profile begins");
     let mut threads: HashMap<u32, Thread> = HashMap::new();
     let mut chosen: Vec<u32> = Vec::new();
@@ -92,7 +96,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         *phases.entry(phase).or_default() += 1;
         for id in &chosen {
             if let Some(t) = threads.get_mut(id) {
-                let (frames, _) = frames_of(t.handle);
+                let frames = if leaf { top_of(t.handle) } else { frames_of(t.handle).0 };
                 t.samples += 1;
                 if !frames.is_empty() {
                     *counts.entry((*id, phase, frames)).or_default() += 1;
