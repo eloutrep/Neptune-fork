@@ -1587,15 +1587,16 @@ impl PlanePass {
 /// plane of `depth`, into that plane: `depth` in the depth-write state,
 /// `plane` readable by pixel shaders. The pass sets the list's descriptor
 /// heap, graphics root signature, pipeline, depth target, viewport,
-/// scissor and topology and puts none of them back: it is for a list that
-/// records nothing of the title's after it.
+/// scissor and topology. A caller recording title draws afterwards must
+/// restore all affected bindings before the next consumer.
 fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+    owner: Option<&HostList>,
+) -> bool {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return false;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -1609,11 +1610,40 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return false;
+    };
+    // Inline passes can exceed the legacy ring before submission. Their
+    // shader-visible views need unique storage held until this list retires.
+    let owned = if let Some(owner) = owner {
+        // SAFETY: plain creation; dimensions came from live resources.
+        let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: u32::from(of.DepthOrArraySize) * u32::from(of.MipLevels),
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })
+        };
+        let Ok(heap) = made else { return false };
+        owner.keep(&heap);
+        Some(heap)
+    } else {
+        None
+    };
+    let (views, cpu_base, gpu_base) = if let Some(heap) = &owned {
+        // SAFETY: a live shader-visible descriptor heap.
+        unsafe { (heap, heap.GetCPUDescriptorHandleForHeapStart().ptr,
+            heap.GetGPUDescriptorHandleForHeapStart().ptr) }
+    } else {
+        (&pass.views, pass.cpu, pass.gpu)
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let slot = if owned.is_some() {
+                slice * u32::from(of.MipLevels) + mip
+            } else {
+                pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS
+            };
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -1643,17 +1673,17 @@ fn record_plane_pass(
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+                ptr: cpu_base + (slot * pass.step) as usize,
             };
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
+                ptr: gpu_base + u64::from(slot * pass.step),
             };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
             unsafe {
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                list.SetDescriptorHeaps(&[Some(views.clone())]);
                 list.SetGraphicsRootSignature(&root);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -1680,6 +1710,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    true
 }
 
 /// Records into `list` the copy of a depth texture into its colour twin
@@ -6741,8 +6772,9 @@ impl HostList {
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
         // still recording the title's commands cannot take. This use sees
-        // the plane as it was; the pass runs when the list closes
-        // (`twins_to_depth`). Counted.
+        // the plane as it was unless the graphics consumer opts into
+        // flush_late_depth_planes; otherwise the pass runs at list close.
+        // Count detections even when the experimental flush resolves them.
         if copy && !colour && twin.plane.is_some() {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
@@ -6762,22 +6794,52 @@ impl HostList {
 
     /// Records the pass that draws the twin of the depth plane of `depth`
     /// into the plane, if `twin` has one, with the moves to the states the
-    /// pass needs; the twin is left in the unordered access state. Only
-    /// for a list that records nothing of the title's afterwards
-    /// (`record_plane_pass`).
+    /// pass needs; the twin is left in the unordered access state. Further
+    /// title draws must restore graphics bindings (`State::after_depth_planes`).
     fn pass_plane(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &crate::resource::Twin,
-    ) {
+        inline: bool,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = &twin.plane else { return false };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        let recorded = record_plane_pass(&self.list, &depth.texture, &plane.texture, inline.then_some(self));
         self.settle(plane, UNORDERED_ACCESS);
+        recorded
+    }
+
+    /// Synchronize material-class planes before a graphics consumer. The
+    /// caller must restore graphics bindings when this returns true. Keep
+    /// the consumer's depth/SRV state, including combined read states.
+    pub(crate) fn flush_late_depth_planes(&self) -> bool {
+        let pending: Vec<_> = self.twins.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().filter(|(_, u)| u.late)
+            .map(|(&key, u)| (key, u.depth.clone(), u.twin.clone())).collect();
+        let mut touched = false;
+        for (key, depth, twin) in pending {
+            let wanted = self.states.lock().unwrap_or_else(|e| e.into_inner())
+                .get(&(std::sync::Arc::as_ptr(&depth) as usize)).map(|s| s.1);
+            // twin_use always records the depth copy before marking it late.
+            let Some(wanted) = wanted else { continue };
+            let recorded = self.pass_plane(&depth, &twin, true);
+            self.settle(&depth, wanted);
+            if !recorded {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("inline depth plane unavailable; retaining deferred plane pass"));
+            }
+            if recorded {
+                touched = true;
+                if let Some(u) = self.twins.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+                    u.late = false;
+                }
+            }
+        }
+        touched
     }
 
     /// Records the copy of a depth texture into its colour twin (`colour`)
@@ -6831,7 +6893,7 @@ impl HostList {
             }
             // Nothing of the title's is recorded after this: the pass may
             // leave its own pipeline and target set.
-            self.pass_plane(depth, twin);
+            self.pass_plane(depth, twin, false);
             self.settle(depth, SHADER_RESOURCE);
         }
     }

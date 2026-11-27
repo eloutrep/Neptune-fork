@@ -474,6 +474,24 @@ enum GivenRoot {
     Table(u64),
 }
 
+pub(crate) fn inline_depth_planes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_DEPTH_PLANE_INLINE").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("inline material-class depth planes enabled for graphics consumers");
+        }
+        on
+    })
+}
+
+/// Own descriptors/resources, never ring handles or mutable title records.
+#[derive(Default)]
+struct SavedTargets {
+    colour: Vec<(Option<ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
+    depth: Option<(ID3D12Resource, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
@@ -506,6 +524,7 @@ pub(crate) struct State {
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    saved_targets: Option<SavedTargets>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -563,6 +582,26 @@ impl Drop for State {
 }
 
 impl State {
+    #[cfg(test)]
+    pub(crate) fn depth_plane_test_state(
+        list: &HostList,
+        colour: &ID3D12Resource,
+        depth: &ID3D12Resource,
+        depth_desc: D3D12_DEPTH_STENCIL_VIEW_DESC,
+    ) -> Self {
+        let mut state = Self::default();
+        state.saved_targets = Some(SavedTargets {
+            colour: vec![(Some(colour.clone()), None)],
+            depth: Some((depth.clone(), Some(depth_desc))),
+        });
+        state.set_topology(list, 4);
+        state.set_viewports(list, &[D3D12_VIEWPORT {
+            Width: 2.0, Height: 4.0, MaxDepth: 1.0, ..Default::default()
+        }]);
+        state.set_scissors(list, &[RECT { left: 1, top: 0, right: 4, bottom: 4 }]);
+        state
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -1272,6 +1311,12 @@ impl State {
             Some((texture, record))
         });
         self.target_formats = formats;
+        if inline_depth_planes() {
+            self.saved_targets = Some(SavedTargets {
+                colour: views.iter().map(|(texture, desc)| (texture.cloned(), *desc)).collect(),
+                depth: dsv.as_ref().map(|(texture, record)| ((*texture).clone(), record.depth_desc())),
+            });
+        }
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
@@ -1395,6 +1440,40 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+    }
+
+    /// The plane pass changes graphics bindings and descriptor heaps. Restore
+    /// fixed-function state from immutable snapshots; bind() restores roots,
+    /// tables and PSO after invalidating both graphics and compute caches.
+    pub(crate) fn after_depth_planes(&mut self, list: &HostList) {
+        self.after_external();
+        self.given = [Vec::new(), Vec::new()];
+        self.host_targets = None;
+        if let Some(host) = crate::host::host() {
+            if let Some(saved) = &self.saved_targets {
+                let rtvs: Vec<_> = saved.colour.iter()
+                    .map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref())).collect();
+                let dsv = saved.depth.as_ref()
+                    .map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
+                // SAFETY: newly created descriptors and owned live resources.
+                unsafe {
+                    list.list.OMSetRenderTargets(rtvs.len() as u32,
+                        (!rtvs.is_empty()).then_some(rtvs.as_ptr()), false,
+                        dsv.as_ref().map(std::ptr::from_ref));
+                }
+            } else {
+                // No title targets were set: a UAV-only draw must not keep
+                // the helper's DSV bound, especially after its SRV transition.
+                // SAFETY: an open graphics command list, no descriptors.
+                unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            }
+        }
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        crate::draw::viewports(list, &self.viewports);
+        let rects = self.scissors.clone();
+        self.set_scissors(list, &rects);
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -1620,6 +1699,20 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
+        self.prepare_target_states(list);
+        if inline_depth_planes() && list.flush_late_depth_planes() {
+            self.after_depth_planes(list);
+            if !self.bind(list, p, false) {
+                return false;
+            }
+            // Rebinding SRVs can change depth state again. Reestablish the
+            // target/read combination after the final bind, as above.
+            self.prepare_target_states(list);
+        }
+        true
+    }
+
+    fn prepare_target_states(&self, list: &HostList) {
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -1644,7 +1737,6 @@ impl State {
             };
             crate::list::ensure_state(list, self.depth as This, state);
         }
-        true
     }
 
     /// A descriptor a shader reads through a table: its host slot made if

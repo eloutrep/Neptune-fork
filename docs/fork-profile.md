@@ -241,3 +241,33 @@ Validate actual in-game view coercions with trace mode, then compare `=1` in
 the same scene with the same pipeline seed and tuned streaming settings
 (`VICTORY_DSTORAGE_WORKERS=physical;VICTORY_DSTORAGE_OLDEST_FIRST=1`). No lighting
 fix, visual-parity or performance gain is established by source review alone.
+
+### Experimental same-list material-class synchronization
+
+`VICTORY_DEPTH_PLANE_INLINE=1` synchronizes a depth texture's material-class
+plane after a same-list twin write and before a graphics consumer draw.
+Default is off. The old path defers the plane draw until command-list close;
+a new GPU regression reproduced missed depth-EQUAL pixels before that flush.
+The class conversion and shader-cache fingerprint remain unchanged.
+
+The helper restores the consumer's depth/SRV resource state and graphics
+targets, viewport, scissors and topology. Target snapshots own resource and
+view descriptions, rather than retaining temporary descriptor-ring handles
+or rereading mutable title descriptors. Both graphics/compute binding caches
+are invalidated and graphics roots, tables and PSO rebound before the draw.
+An originally empty target set explicitly unbinds the helper's depth target.
+Unavailable helper pipelines retain the deferred fallback and log a warning.
+
+Inline passes use unique shader-visible descriptor heaps retained by the
+recording list through execution, avoiding overwrite of the old 256-slot ring.
+Four hardware readback cases cover the inter-list control, same-list class
+visibility, target/viewport/scissor restoration and a 257-slice stress case.
+The same-list cases use a read-only DSV and combined depth/SRV resource state.
+These fixtures directly
+call the flush/restoration helpers; they do not exercise the complete title
+descriptor-to-prepare_for path. Compute, copy and resolve consumers retain
+their existing deferred behavior. PLANES[2] counts detected same-list uses,
+including uses resolved by this experiment, rather than unresolved defects.
+In-game reduction of flashing geometry or lighting artifacts is unproven.
+Compare the same scene with Series S, FSR off, BVH/RT off and the existing
+tuned storage settings; retain D:\RyukiCache across both runs.
