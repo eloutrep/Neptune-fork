@@ -3980,6 +3980,8 @@ impl State {
             if !selected_slot(&fresh, slot) {
                 continue;
             }
+            #[cfg(feature = "diagnostics")]
+            let timed = (TABLE_STATS[0].fetch_add(1, Ordering::Relaxed), std::time::Instant::now()).1;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
@@ -4043,6 +4045,8 @@ impl State {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
+                    #[cfg(feature = "diagnostics")]
+                    TABLE_STATS[1].fetch_add(1, Ordering::Relaxed);
                     made.push((slot, first * 32));
                     continue;
                 }
@@ -4079,6 +4083,11 @@ impl State {
                         known.ready.push((reader, depth));
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                {
+                    TABLE_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    TABLE_STATS[7].fetch_add(timed.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 made.push((slot, first * 32));
                 continue;
             }
@@ -4092,6 +4101,31 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            #[cfg(feature = "diagnostics")]
+            {
+                TABLE_STATS[3].fetch_add(1, Ordering::Relaxed);
+                TABLE_STATS[4].fetch_add(u64::from(n), Ordering::Relaxed);
+                // (Neptune census) Made before, in another list, in this frame or the two
+                // before: what tables kept across lists would spare; and of those, ones
+                // without a constant buffer (no per-submission data).
+                let cbv = (0..n).any(|k| matches!(crate::descriptor::view(table + u64::from(k) * 32), Some(View::Constant(..))));
+                let frame = crate::frame::current();
+                let mut seen = SEEN_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+                let seen = seen.get_or_insert_with(std::collections::HashMap::new);
+                if seen.get(&key).is_some_and(|&at| at + 2 >= frame) {
+                    TABLE_STATS[8].fetch_add(1, Ordering::Relaxed);
+                    if !cbv {
+                        TABLE_STATS[9].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if !cbv {
+                    TABLE_STATS[10].fetch_add(1, Ordering::Relaxed);
+                }
+                seen.insert(key, frame);
+                if seen.len() > 1 << 20 {
+                    seen.retain(|_, at| *at + 2 >= frame);
+                }
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -4162,6 +4196,8 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        #[cfg(feature = "diagnostics")]
+                        TABLE_STATS[5].fetch_add(1, Ordering::Relaxed);
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -4212,6 +4248,8 @@ impl State {
                     }
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            TABLE_STATS[6].fetch_add(timed.elapsed().as_nanos() as u64, Ordering::Relaxed);
             made.push((slot, first * 32));
         }
         made
@@ -4824,6 +4862,17 @@ thread_local! {
 /// (fxceless #927) Since the start: host slots of tables made with the unsigned twin of a
 /// 16-bit float or signed buffer view (`descriptor::host::half_view`).
 pub(crate) static HALF_VIEWS_SHOWN: AtomicU64 = AtomicU64::new(0);
+
+/// (Neptune, diagnostics) Fresh descriptor tables since the last line: asked,
+/// left as they were (`ready_once`), found in the list's cache and gone through
+/// again, made anew; entries made; constant-buffer entries made; ns making
+/// anew; ns going through found ones. For the persistent-tables design.
+#[cfg(feature = "diagnostics")]
+pub(crate) static TABLE_STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// (Neptune census, diagnostics) Fresh tables made, by key, with the frame.
+#[cfg(feature = "diagnostics")]
+static SEEN_TABLES: std::sync::Mutex<Option<std::collections::HashMap<(u64, u32, u64), u64>>> = std::sync::Mutex::new(None);
 
 /// (fxceless #927) Logs, once per shader (at most 256), that a stage moves 16-bit halves as
 /// unsigned integers through table places: the face programs (`compute_graph_ops`,
